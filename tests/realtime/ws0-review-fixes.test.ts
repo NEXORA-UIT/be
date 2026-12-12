@@ -306,7 +306,7 @@ describe('WS-0 Review Fixes Verification', () => {
     });
     const shortJwt = await new SignJWT({ userId: actor.user.id, refreshTokenId: refreshRow.id })
       .setProtectedHeader({ alg: 'HS256' })
-      .setExpirationTime('1s')
+      .setExpirationTime('2s')
       .sign(authConfig.accessSecret);
 
     const socket = new WebSocket(`ws://127.0.0.1:${wsPort}/realtime?token=${shortJwt}`);
@@ -315,27 +315,76 @@ describe('WS-0 Review Fixes Verification', () => {
       socket.once('error', reject);
     });
 
-    const joined = new Promise<void>((resolve) => {
-      socket.once('message', (raw) => {
+    const receivedAfterExpiry: string[] = [];
+    let isJoined = false;
+    const onPostJoinMessage = (raw: WebSocket.RawData) => {
+      if (isJoined) {
+        receivedAfterExpiry.push(raw.toString());
+      }
+    };
+    socket.on('message', onPostJoinMessage);
+
+    const joined = new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        cleanup();
+        reject(new Error('Timed out waiting for JOINED_BOARD'));
+      }, 5_000);
+      const onMessage = (raw: WebSocket.RawData) => {
         const msg = JSON.parse(raw.toString()) as { event: string };
-        if (msg.event === 'JOINED_BOARD') resolve();
-      });
+        if (msg.event === 'JOINED_BOARD') {
+          isJoined = true;
+          cleanup();
+          resolve();
+        }
+      };
+      const onClose = (code: number) => {
+        cleanup();
+        reject(new Error(`Socket closed (${code}) before JOINED_BOARD`));
+      };
+      const onError = (err: Error) => {
+        cleanup();
+        reject(err);
+      };
+      const cleanup = () => {
+        clearTimeout(timeout);
+        socket.off('message', onMessage);
+        socket.off('close', onClose);
+        socket.off('error', onError);
+      };
+
+      socket.on('message', onMessage);
+      socket.once('close', onClose);
+      socket.once('error', onError);
     });
     socket.send(JSON.stringify({ action: 'JOIN_BOARD', boardId: board.id }));
     await joined;
 
-    const receivedAfterExpiry: string[] = [];
-    socket.on('message', (raw) => {
-      receivedAfterExpiry.push(raw.toString());
-    });
-
-    const closed = new Promise<number>((resolve) => {
-      socket.once('close', (code) => resolve(code));
+    const closed = new Promise<number>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        cleanup();
+        reject(new Error('Timed out waiting for exact JWT expiry close'));
+      }, 5_000);
+      const onClose = (code: number) => {
+        cleanup();
+        resolve(code);
+      };
+      const onError = (err: Error) => {
+        cleanup();
+        reject(err);
+      };
+      const cleanup = () => {
+        clearTimeout(timeout);
+        socket.off('close', onClose);
+        socket.off('error', onError);
+      };
+      socket.once('close', onClose);
+      socket.once('error', onError);
     });
     assert.equal(await closed, 4401);
 
     await emitBoardChange(board.id, 'CARD_UPDATED');
     await new Promise((resolve) => setTimeout(resolve, 30));
+    socket.off('message', onPostJoinMessage);
     assert.equal(receivedAfterExpiry.length, 0);
   });
 });
