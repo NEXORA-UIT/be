@@ -131,6 +131,20 @@ export class ConnectionRegistry {
     }
   }
 
+  closeByBoardId(boardId: string, code = 4403, reason = 'BOARD_UNAVAILABLE'): void {
+    const set = this.boardSockets.get(boardId);
+    if (!set) return;
+
+    for (const socket of Array.from(set)) {
+      try {
+        socket.close(code, reason);
+      } catch {
+        socket.terminate();
+      }
+      this.unregister(socket);
+    }
+  }
+
   getAllEntries(): [WebSocket, SocketSessionMetadata][] {
     return Array.from(this.socketMetadata.entries());
   }

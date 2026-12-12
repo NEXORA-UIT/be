@@ -19,12 +19,12 @@ CREATE TYPE "AiProposalStatus" AS ENUM ('PENDING', 'APPROVED', 'REJECTED', 'EXPI
 -- CreateEnum
 CREATE TYPE "AiActionType" AS ENUM (
   'CREATE_CARD',
-  'UPDATE_CARD',
+  'CREATE_CARDS_BATCH',
+  'BREAKDOWN_CARD_TASKS',
+  'RESCHEDULE_CARD',
+  'REASSIGN_CARD',
   'MOVE_CARD',
-  'ASSIGN_CARD',
-  'CREATE_TASK',
-  'ADD_DEPENDENCY',
-  'ARCHIVE_CARD'
+  'LINK_DEPENDENCIES'
 );
 
 -- AlterTable
@@ -37,8 +37,15 @@ ALTER TABLE "User"
 -- AlterTable
 ALTER TABLE "OAuthAccount"
   ADD COLUMN "providerUsername" TEXT,
-  ADD COLUMN "encryptedAccessToken" TEXT,
-  ADD COLUMN "tokenScopes" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[];
+  ADD COLUMN "accessTokenEncrypted" TEXT,
+  ADD COLUMN "scopes" TEXT;
+
+-- AlterTable
+ALTER TABLE "BoardMembership"
+  ADD COLUMN "specialty" TEXT,
+  ADD COLUMN "skills" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+  ADD COLUMN "maxActiveCards" INTEGER NOT NULL DEFAULT 5,
+  ADD COLUMN "githubUsername" TEXT;
 
 -- CreateTable
 CREATE TABLE "documents" (
@@ -161,6 +168,7 @@ CREATE TABLE "AiProposal" (
   "status" "AiProposalStatus" NOT NULL DEFAULT 'PENDING',
   "summary" TEXT NOT NULL,
   "payloadJson" JSONB NOT NULL,
+  "editedPayload" JSONB,
   "targetSnapshotsJson" JSONB,
   "idempotencyKey" TEXT,
   "decisionResultJson" JSONB,

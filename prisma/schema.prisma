@@ -91,12 +91,12 @@ enum AiProposalStatus {
 
 enum AiActionType {
   CREATE_CARD
-  UPDATE_CARD
+  CREATE_CARDS_BATCH
+  BREAKDOWN_CARD_TASKS
+  RESCHEDULE_CARD
+  REASSIGN_CARD
   MOVE_CARD
-  ASSIGN_CARD
-  CREATE_TASK
-  ADD_DEPENDENCY
-  ARCHIVE_CARD
+  LINK_DEPENDENCIES
 }
 
 model User {
@@ -151,12 +151,12 @@ model OAuthAccount {
   id                String        @id @default(uuid()) @db.Uuid
   userId            String        @db.Uuid
   provider          OAuthProvider
-  providerAccountId String
-  providerEmail     String?
-  providerUsername  String?
-  encryptedAccessToken String?
-  tokenScopes       String[]      @default([])
-  createdAt         DateTime      @default(now()) @db.Timestamptz(3)
+  providerAccountId    String
+  providerEmail        String?
+  providerUsername     String?
+  accessTokenEncrypted String?
+  scopes               String?
+  createdAt            DateTime      @default(now()) @db.Timestamptz(3)
   updatedAt         DateTime      @updatedAt @db.Timestamptz(3)
   user              User          @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -265,6 +265,10 @@ model BoardMembership {
   role                  BoardRole             @default(MEMBER)
   appointedBy           String?               @db.Uuid
   appointmentProvenance AppointmentProvenance @default(UNKNOWN)
+  specialty             String?
+  skills                String[]              @default([])
+  maxActiveCards        Int                   @default(5)
+  githubUsername        String?
   createdAt             DateTime              @default(now()) @db.Timestamptz(3)
   updatedAt             DateTime              @updatedAt @db.Timestamptz(3)
   board                 Board                 @relation(fields: [boardId], references: [id], onDelete: Cascade)
@@ -623,6 +627,7 @@ model AiProposal {
   status              AiProposalStatus @default(PENDING)
   summary             String
   payloadJson         Json             @db.JsonB
+  editedPayload       Json?            @db.JsonB
   targetSnapshotsJson Json?            @db.JsonB
   idempotencyKey      String?          @unique
   decisionResultJson  Json?            @db.JsonB

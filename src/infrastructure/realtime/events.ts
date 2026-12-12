@@ -1,4 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { prisma } from '../database/prisma.js';
+import { broadcastToBoard } from '../websocket/broadcaster.service.js';
+import { connectionRegistry } from '../websocket/connection.registry.js';
+import { REALTIME_EVENTS } from '../websocket/websocket.types.js';
 
 export type BoardChangeEvent = {
   boardId: string;
@@ -28,12 +32,20 @@ export function registerRealtimeGateway(nextGateway: RealtimeGateway) {
 }
 
 export async function emitBoardChange(boardId: string, change: string) {
+  const occurredAt = new Date().toISOString();
   await gateway?.emitBoardChange({
     boardId,
     change,
-    occurredAt: new Date().toISOString(),
+    occurredAt,
     eventId: randomUUID(),
     schemaVersion: 1,
+  });
+  broadcastToBoard({
+    boardId,
+    event: REALTIME_EVENTS.BOARD_CHANGED,
+    actor: { userId: 'system', fullName: 'System' },
+    data: { boardId, change },
+    occurredAt,
   });
 }
 
@@ -47,16 +59,30 @@ export async function emitWorkspaceChange(workspaceId: string, change: string) {
 
 export async function disconnectRealtimeSession(refreshTokenId: string) {
   await gateway?.disconnectSession(refreshTokenId);
+  connectionRegistry.closeByRefreshTokenId(refreshTokenId);
 }
 
 export async function disconnectRealtimeUser(userId: string) {
   await gateway?.disconnectUser(userId);
+  connectionRegistry.closeByUserId(userId);
 }
 
 export async function disconnectRealtimeBoard(boardId: string) {
   await gateway?.disconnectBoard(boardId);
+  connectionRegistry.closeByBoardId(boardId);
 }
 
 export async function disconnectRealtimeWorkspace(workspaceId: string) {
   await gateway?.disconnectWorkspace(workspaceId);
+  try {
+    const boards = await prisma.board.findMany({
+      where: { workspaceId },
+      select: { id: true },
+    });
+    for (const board of boards) {
+      connectionRegistry.closeByBoardId(board.id);
+    }
+  } catch {
+    // Ignore when database is not connected in unit tests
+  }
 }

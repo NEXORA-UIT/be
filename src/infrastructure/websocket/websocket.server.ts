@@ -46,9 +46,8 @@ function rejectUpgrade(
   socket.destroy();
 }
 
-function extractToken(request: IncomingMessage): string | null {
-  const url = new URL(request.url ?? '', 'http://localhost');
-  const queryToken = url.searchParams.get('token');
+function extractToken(request: IncomingMessage, parsedUrl: URL): string | null {
+  const queryToken = parsedUrl.searchParams.get('token');
   if (queryToken && queryToken.trim().length > 0) {
     return queryToken.trim();
   }
@@ -72,14 +71,27 @@ export function initRealtimeWebSocket(server: Server): WebSocketServer {
   wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_SIZE });
 
   server.on('upgrade', async (request: IncomingMessage, socket: Duplex, head: Buffer) => {
-    const url = new URL(request.url ?? '', 'http://localhost');
+    let url: URL;
+    try {
+      url = new URL(request.url ?? '', 'http://localhost');
+    } catch {
+      rejectUpgrade(
+        socket,
+        400,
+        'Bad Request',
+        'INVALID_URL',
+        'URL nâng cấp WebSocket không hợp lệ',
+      );
+      return;
+    }
+
     const pathname = url.pathname;
 
     if (pathname !== '/realtime' && pathname !== '/api/v1/realtime') {
       return;
     }
 
-    const token = extractToken(request);
+    const token = extractToken(request, url);
     if (!token) {
       rejectUpgrade(socket, 401, 'Unauthorized', 'UNAUTHORIZED', 'Thiếu token xác thực');
       return;
@@ -87,8 +99,14 @@ export function initRealtimeWebSocket(server: Server): WebSocketServer {
 
     try {
       const authResult = await authenticate(`Bearer ${token}`);
+      const tokenExpiresAtMs = authResult.accessExpiresAt * 1000;
       wss!.handleUpgrade(request, socket, head, (ws) => {
-        setupWebSocketConnection(ws, authResult.auth.userId, authResult.auth.refreshTokenId);
+        setupWebSocketConnection(
+          ws,
+          authResult.auth.userId,
+          authResult.auth.refreshTokenId,
+          tokenExpiresAtMs,
+        );
       });
     } catch (error: unknown) {
       const err = error as { statusCode?: number; code?: string; message?: string };
@@ -109,9 +127,13 @@ export function initRealtimeWebSocket(server: Server): WebSocketServer {
   return wss;
 }
 
-function setupWebSocketConnection(socket: WebSocket, userId: string, refreshTokenId: string): void {
+function setupWebSocketConnection(
+  socket: WebSocket,
+  userId: string,
+  refreshTokenId: string,
+  tokenExpiresAt: number,
+): void {
   const socketId = randomUUID();
-  const tokenExpiresAt = Date.now() + 15 * 60 * 1000;
 
   connectionRegistry.register(socket, {
     socketId,
@@ -152,6 +174,15 @@ function setupWebSocketConnection(socket: WebSocket, userId: string, refreshToke
     }
 
     if (action === 'JOIN_BOARD') {
+      if (tokenExpiresAt && Date.now() > tokenExpiresAt) {
+        try {
+          socket.close(4401, 'TOKEN_EXPIRED');
+        } catch {
+          socket.terminate();
+        }
+        connectionRegistry.unregister(socket);
+        return;
+      }
       try {
         await requireBoardAccess(userId, boardId);
         connectionRegistry.joinBoard(socket, boardId);
