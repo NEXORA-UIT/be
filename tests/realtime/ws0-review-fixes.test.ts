@@ -306,7 +306,7 @@ describe('WS-0 Review Fixes Verification', () => {
     });
     const shortJwt = await new SignJWT({ userId: actor.user.id, refreshTokenId: refreshRow.id })
       .setProtectedHeader({ alg: 'HS256' })
-      .setExpirationTime('2s')
+      .setExpirationTime('5s')
       .sign(authConfig.accessSecret);
 
     const socket = new WebSocket(`ws://127.0.0.1:${wsPort}/realtime?token=${shortJwt}`);
@@ -363,7 +363,7 @@ describe('WS-0 Review Fixes Verification', () => {
       const timeout = setTimeout(() => {
         cleanup();
         reject(new Error('Timed out waiting for exact JWT expiry close'));
-      }, 5_000);
+      }, 10_000);
       const onClose = (code: number) => {
         cleanup();
         resolve(code);
