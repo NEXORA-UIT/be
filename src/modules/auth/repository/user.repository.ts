@@ -6,6 +6,10 @@ const profileSelect = {
   email: true,
   fullName: true,
   avatarUrl: true,
+  systemRole: true,
+  headline: true,
+  skills: true,
+  bio: true,
   status: true,
   createdAt: true,
   updatedAt: true,
@@ -30,7 +34,16 @@ export const userRepository = {
   updatePassword(id: string, passwordHash: string) {
     return prisma.user.update({ where: { id }, data: { passwordHash } });
   },
-  updateProfile(id: string, data: { fullName?: string; avatarUrl?: string | null }) {
+  updateProfile(
+    id: string,
+    data: {
+      fullName?: string;
+      avatarUrl?: string | null;
+      headline?: string | null;
+      skills?: string[];
+      bio?: string | null;
+    },
+  ) {
     return prisma.user.update({ where: { id }, data, select: profileSelect });
   },
   isUniqueViolation(error: unknown) {

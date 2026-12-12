@@ -57,6 +57,12 @@ export const authErrors = {
     return new AppError(401, 'GOOGLE_AUTHENTICATION_FAILED', 'Không thể xác thực với Google');
   },
   oauthAccountConflict() {
-    return new AppError(409, 'OAUTH_ACCOUNT_CONFLICT', 'Tài khoản Google đã được liên kết');
+    return new AppError(409, 'OAUTH_ACCOUNT_CONFLICT', 'Tài khoản OAuth đã được liên kết');
+  },
+  githubAuthenticationFailed() {
+    return new AppError(401, 'GITHUB_AUTHENTICATION_FAILED', 'Không thể xác thực với GitHub');
+  },
+  githubOAuthNotConfigured() {
+    return new AppError(503, 'OAUTH_NOT_CONFIGURED', 'GitHub OAuth chưa được cấu hình');
   },
 };

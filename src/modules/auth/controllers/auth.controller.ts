@@ -1,4 +1,10 @@
 import type { Request, Response } from 'express';
+import { randomUUID } from 'node:crypto';
+import { attachmentStorage } from '../../../infrastructure/storage/attachment-storage.js';
+import { assertValidAttachmentStorageKey } from '../../../infrastructure/storage/object-storage.js';
+import { AppError } from '../../../shared/errors/app.error.js';
+import { userRepository } from '../repository/user.repository.js';
+import { profile } from '../utils/user.mapper.js';
 import type {
   RegisterDto,
   LoginDto,
@@ -78,4 +84,39 @@ export async function resetPasswordController(request: Request, response: Respon
   const { token, newPassword } = request.body as ResetPasswordDto;
   await resetPassword(token, newPassword);
   response.status(200).json({ success: true, data: {} });
+}
+
+export async function uploadAvatarController(request: Request, response: Response) {
+  const file = request.file;
+  if (!file) {
+    throw new AppError(400, 'AVATAR_FILE_REQUIRED', 'Vui lòng chọn tệp ảnh đại diện');
+  }
+
+  const storageKey = randomUUID();
+  await attachmentStorage.put(file.buffer, {
+    storageKey,
+    contentType: file.mimetype,
+    fileName: file.originalname || 'avatar.png',
+  });
+
+  const avatarUrl = `/api/v1/auth/avatars/${storageKey}`;
+  const updated = await userRepository.updateProfile(request.auth.userId, { avatarUrl });
+  response.status(200).json({ success: true, data: profile(updated) });
+}
+
+export async function getAvatarController(request: Request, response: Response) {
+  const storageKey = String(request.params.storageKey ?? '');
+  try {
+    assertValidAttachmentStorageKey(storageKey);
+  } catch {
+    throw new AppError(404, 'AVATAR_NOT_FOUND', 'Không tìm thấy ảnh đại diện');
+  }
+
+  try {
+    const content = await attachmentStorage.get(storageKey);
+    response.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    response.status(200).send(content);
+  } catch {
+    throw new AppError(404, 'AVATAR_NOT_FOUND', 'Không tìm thấy ảnh đại diện');
+  }
 }
