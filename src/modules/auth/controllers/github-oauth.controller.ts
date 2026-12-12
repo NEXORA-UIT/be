@@ -1,23 +1,44 @@
 import type { Request, Response } from 'express';
 
-import type { GitHubOAuthCallbackDto, GitHubOAuthStartDto } from '../dto/github-oauth.schema.js';
+import { AppError } from '../../../shared/errors/app.error.js';
+import { ERROR_CODE } from '../../../shared/errors/error-code.js';
+import {
+  githubOAuthStartSchema,
+  type GitHubOAuthCallbackDto,
+  type GitHubOAuthStartDto,
+} from '../dto/github-oauth.schema.js';
 import { completeGitHubOAuth, startGitHubOAuth } from '../services/github-oauth.service.js';
 
 export async function startGitHubOAuthController(request: Request, response: Response) {
-  const queryMode = request.query.mode;
-  const queryBoardId =
-    typeof request.query.boardId === 'string' ? request.query.boardId : undefined;
-  const queryReturnTo =
-    typeof request.query.returnTo === 'string' ? request.query.returnTo : undefined;
-
   const body = (request.body ?? {}) as Partial<GitHubOAuthStartDto>;
-  const mode = body.mode ?? (queryMode === 'connect_repo' ? 'connect_repo' : 'login');
+  const rawInput =
+    request.method === 'GET'
+      ? {
+          mode: typeof request.query.mode === 'string' ? request.query.mode : undefined,
+          boardId: typeof request.query.boardId === 'string' ? request.query.boardId : undefined,
+          returnTo:
+            typeof request.query.returnTo === 'string' ? request.query.returnTo : undefined,
+        }
+      : {
+          mode: body.mode,
+          boardId: body.boardId,
+          returnTo: body.returnTo,
+        };
+
+  const parsed = githubOAuthStartSchema.safeParse(rawInput);
+  if (!parsed.success) {
+    const details = parsed.error.issues.map((issue) => ({
+      field: issue.path.join('.'),
+      message: issue.message,
+    }));
+    throw new AppError(400, ERROR_CODE.validation, 'Dữ liệu đầu vào không hợp lệ', details);
+  }
 
   const result = await startGitHubOAuth({
-    mode,
+    mode: parsed.data.mode,
     userId: request.auth?.userId,
-    boardId: body.boardId ?? queryBoardId,
-    returnTo: body.returnTo ?? queryReturnTo,
+    boardId: parsed.data.boardId,
+    returnTo: parsed.data.returnTo,
   });
 
   response.status(200).json({ success: true, data: result });

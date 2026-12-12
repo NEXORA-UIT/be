@@ -105,7 +105,8 @@ export async function completeGitHubOAuth(
       code: input.authorizationCode,
     });
     profile = await client.fetchUserProfile(tokenExchange.accessToken);
-  } catch {
+  } catch (error) {
+    console.error('[GitHub OAuth] Token exchange or profile fetch failed:', error);
     throw authErrors.githubAuthenticationFailed();
   }
 

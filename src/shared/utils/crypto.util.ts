@@ -16,13 +16,15 @@ function resolveEncryptionKey(): Buffer {
     return createHash('sha256').update(configured, 'utf8').digest();
   }
 
-  const fallbackSecret = process.env.JWT_ACCESS_SECRET?.trim();
-  if (fallbackSecret) {
-    return createHash('sha256').update(`nexora-oauth:${fallbackSecret}`, 'utf8').digest();
+  if (process.env.NODE_ENV !== 'production') {
+    const fallbackSecret = process.env.JWT_ACCESS_SECRET?.trim();
+    if (fallbackSecret) {
+      return createHash('sha256').update(`nexora-oauth:${fallbackSecret}`, 'utf8').digest();
+    }
   }
 
   throw new Error(
-    'OAUTH_TOKEN_ENCRYPTION_KEY or JWT_ACCESS_SECRET is required for token encryption',
+    'OAUTH_TOKEN_ENCRYPTION_KEY is required for token encryption in production (JWT_ACCESS_SECRET fallback is dev/test only)',
   );
 }
 
