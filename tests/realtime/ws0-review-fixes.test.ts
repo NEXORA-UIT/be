@@ -105,7 +105,7 @@ describe('WS-0 Review Fixes Verification', () => {
 
     const shortJwt = await new SignJWT({ userId: user.id, refreshTokenId: refreshRow.id })
       .setProtectedHeader({ alg: 'HS256' })
-      .setExpirationTime('1s')
+      .setExpirationTime('3s')
       .sign(authConfig.accessSecret);
 
     const ws = new WebSocket(`ws://127.0.0.1:${wsPort}/realtime?token=${shortJwt}`);
@@ -123,8 +123,14 @@ describe('WS-0 Review Fixes Verification', () => {
       `Expected tokenExpiresAt near JWT exp, got ${entry[1].tokenExpiresAt}`,
     );
 
-    const closePromise = new Promise<number>((resolve) => {
-      ws.once('close', (code) => resolve(code));
+    const closePromise = new Promise<number>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        reject(new Error('Timed out waiting for socket close on JWT expiry'));
+      }, 6_000);
+      ws.once('close', (code) => {
+        clearTimeout(timeout);
+        resolve(code);
+      });
     });
     const closeCode = await closePromise;
     assert.equal(closeCode, 4401);
