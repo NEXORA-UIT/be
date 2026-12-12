@@ -6,6 +6,10 @@ import { prisma } from './infrastructure/database/prisma.js';
 import { startWorkers } from './jobs/workers.js';
 import { closeQueues } from './infrastructure/queue/queue.client.js';
 import { attachSocketServer } from './infrastructure/realtime/socket.server.js';
+import {
+  closeRealtimeWebSocket,
+  initRealtimeWebSocket,
+} from './infrastructure/websocket/websocket.server.js';
 
 try {
   await prisma.$connect();
@@ -13,14 +17,17 @@ try {
   const workers = appConfig.backgroundWorkersEnabled ? await startWorkers() : undefined;
   const httpServer = createServer(app);
   const realtime = await attachSocketServer(httpServer);
+  initRealtimeWebSocket(httpServer);
 
   httpServer.listen(appConfig.port, () => {
     console.log(`Nexora API listening on port ${appConfig.port}`);
     if (workers) console.log('BullMQ workers started');
     console.log('Socket.IO realtime started');
+    console.log('Native WebSocket realtime started on /realtime');
   });
 
   const shutdown = async () => {
+    await closeRealtimeWebSocket();
     await realtime.close();
     await workers?.close();
     await closeQueues();
