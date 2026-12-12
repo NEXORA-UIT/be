@@ -63,11 +63,19 @@ function extractToken(request: IncomingMessage, parsedUrl: URL): string | null {
   return null;
 }
 
-export function initRealtimeWebSocket(server: Server): WebSocketServer {
+export interface InitRealtimeWebSocketOptions {
+  checkBoardAccess?: typeof requireBoardAccess;
+}
+
+export function initRealtimeWebSocket(
+  server: Server,
+  options: InitRealtimeWebSocketOptions = {},
+): WebSocketServer {
   if (wss) {
     return wss;
   }
 
+  const checkBoardAccess = options.checkBoardAccess ?? requireBoardAccess;
   wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_SIZE });
 
   server.on('upgrade', async (request: IncomingMessage, socket: Duplex, head: Buffer) => {
@@ -106,6 +114,7 @@ export function initRealtimeWebSocket(server: Server): WebSocketServer {
           authResult.auth.userId,
           authResult.auth.refreshTokenId,
           tokenExpiresAtMs,
+          checkBoardAccess,
         );
       });
     } catch (error: unknown) {
@@ -132,8 +141,10 @@ function setupWebSocketConnection(
   userId: string,
   refreshTokenId: string,
   tokenExpiresAt: number,
+  checkBoardAccess: typeof requireBoardAccess,
 ): void {
   const socketId = randomUUID();
+  const boardIntentSeq = new Map<string, number>();
 
   connectionRegistry.register(socket, {
     socketId,
@@ -141,6 +152,29 @@ function setupWebSocketConnection(
     refreshTokenId,
     tokenExpiresAt,
   });
+
+  const closeExpiredSocket = () => {
+    connectionRegistry.unregister(socket);
+    try {
+      socket.close(4401, 'TOKEN_EXPIRED');
+    } catch {
+      socket.terminate();
+    }
+  };
+
+  let expiryTimer: NodeJS.Timeout | null = null;
+  if (tokenExpiresAt > 0) {
+    const delayMs = Math.max(0, tokenExpiresAt - Date.now());
+    expiryTimer = setTimeout(closeExpiredSocket, delayMs);
+    expiryTimer.unref?.();
+  }
+
+  const clearExpiryTimer = () => {
+    if (expiryTimer) {
+      clearTimeout(expiryTimer);
+      expiryTimer = null;
+    }
+  };
 
   socket.on('pong', () => {
     connectionRegistry.setAlive(socket, true);
@@ -175,16 +209,18 @@ function setupWebSocketConnection(
 
     if (action === 'JOIN_BOARD') {
       if (tokenExpiresAt && Date.now() > tokenExpiresAt) {
-        try {
-          socket.close(4401, 'TOKEN_EXPIRED');
-        } catch {
-          socket.terminate();
-        }
-        connectionRegistry.unregister(socket);
+        clearExpiryTimer();
+        closeExpiredSocket();
         return;
       }
+      const seq = (boardIntentSeq.get(boardId) ?? 0) + 1;
+      boardIntentSeq.set(boardId, seq);
+
       try {
-        await requireBoardAccess(userId, boardId);
+        await checkBoardAccess(userId, boardId);
+        if (socket.readyState !== WebSocket.OPEN || boardIntentSeq.get(boardId) !== seq) {
+          return;
+        }
         connectionRegistry.joinBoard(socket, boardId);
         const ack: ServerAckMessage = {
           event: 'JOINED_BOARD',
@@ -193,12 +229,16 @@ function setupWebSocketConnection(
         };
         sendJson(socket, ack);
       } catch {
-        sendError(socket, 'FORBIDDEN', 'Bạn không có quyền truy cập Bảng này');
+        if (socket.readyState === WebSocket.OPEN && boardIntentSeq.get(boardId) === seq) {
+          sendError(socket, 'FORBIDDEN', 'Bạn không có quyền truy cập Bảng này');
+        }
       }
       return;
     }
 
     if (action === 'LEAVE_BOARD') {
+      const seq = (boardIntentSeq.get(boardId) ?? 0) + 1;
+      boardIntentSeq.set(boardId, seq);
       connectionRegistry.leaveBoard(socket, boardId);
       const ack: ServerAckMessage = {
         event: 'LEFT_BOARD',
@@ -210,10 +250,12 @@ function setupWebSocketConnection(
   });
 
   socket.on('close', () => {
+    clearExpiryTimer();
     connectionRegistry.unregister(socket);
   });
 
   socket.on('error', () => {
+    clearExpiryTimer();
     connectionRegistry.unregister(socket);
     try {
       socket.terminate();

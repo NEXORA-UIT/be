@@ -116,7 +116,7 @@ CREATE TABLE "GitHubConnection" (
 CREATE TABLE "CardGitActivity" (
   "id" UUID NOT NULL,
   "connectionId" UUID NOT NULL,
-  "cardId" UUID NOT NULL,
+  "cardId" UUID,
   "activityType" "GitActivityType" NOT NULL,
   "externalId" TEXT NOT NULL,
   "title" TEXT NOT NULL,
@@ -253,7 +253,7 @@ ALTER TABLE "GitHubConnection" ADD CONSTRAINT "GitHubConnection_connectedBy_fkey
 ALTER TABLE "CardGitActivity" ADD CONSTRAINT "CardGitActivity_connectionId_fkey" FOREIGN KEY ("connectionId") REFERENCES "GitHubConnection"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- AddForeignKey
-ALTER TABLE "CardGitActivity" ADD CONSTRAINT "CardGitActivity_cardId_fkey" FOREIGN KEY ("cardId") REFERENCES "Card"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+ALTER TABLE "CardGitActivity" ADD CONSTRAINT "CardGitActivity_cardId_fkey" FOREIGN KEY ("cardId") REFERENCES "Card"("id") ON DELETE SET NULL ON UPDATE CASCADE;
 
 -- AddForeignKey
 ALTER TABLE "AiConversation" ADD CONSTRAINT "AiConversation_boardId_fkey" FOREIGN KEY ("boardId") REFERENCES "Board"("id") ON DELETE CASCADE ON UPDATE CASCADE;

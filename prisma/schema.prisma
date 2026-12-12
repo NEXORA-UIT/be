@@ -570,7 +570,7 @@ model GitHubConnection {
 model CardGitActivity {
   id              String           @id @default(uuid()) @db.Uuid
   connectionId    String           @db.Uuid
-  cardId          String           @db.Uuid
+  cardId          String?          @db.Uuid
   activityType    GitActivityType
   externalId      String
   title           String
@@ -583,7 +583,7 @@ model CardGitActivity {
   metadata        Json             @default("{}") @db.JsonB
   createdAt       DateTime         @default(now()) @db.Timestamptz(3)
   connection      GitHubConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
-  card            Card             @relation(fields: [cardId], references: [id], onDelete: Cascade)
+  card            Card?            @relation(fields: [cardId], references: [id], onDelete: SetNull)
 
   @@unique([connectionId, activityType, externalId])
   @@index([cardId, occurredAt])

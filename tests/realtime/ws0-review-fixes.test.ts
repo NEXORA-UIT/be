@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import http, { type Server } from 'node:http';
 import net from 'node:net';
 import { after, before, describe, it } from 'node:test';
-import { AiActionType, OAuthProvider } from '@prisma/client';
+import { AiActionType, GitActivityType, OAuthProvider } from '@prisma/client';
 import { SignJWT } from 'jose';
 import WebSocket from 'ws';
 import { app } from '../../src/app.js';
@@ -123,11 +123,9 @@ describe('WS-0 Review Fixes Verification', () => {
       `Expected tokenExpiresAt near JWT exp, got ${entry[1].tokenExpiresAt}`,
     );
 
-    await new Promise((resolve) => setTimeout(resolve, 1_200));
     const closePromise = new Promise<number>((resolve) => {
       ws.once('close', (code) => resolve(code));
     });
-    ws.send(JSON.stringify({ action: 'JOIN_BOARD', boardId: randomUUID() }));
     const closeCode = await closePromise;
     assert.equal(closeCode, 4401);
   });
@@ -243,5 +241,184 @@ describe('WS-0 Review Fixes Verification', () => {
       assert.equal(proposal.actionType, actionType);
       assert.deepEqual(proposal.editedPayload, { adjusted: true });
     }
+
+    const list = await prisma.list.create({
+      data: { boardId: board.id, name: 'Todo', position: 0 },
+    });
+    const card = await prisma.card.create({
+      data: { boardId: board.id, listId: list.id, cardKey: 'NEX-1', title: 'Linked Card' },
+    });
+    const connection = await prisma.gitHubConnection.create({
+      data: {
+        boardId: board.id,
+        connectedBy: actor.user.id,
+        repoOwner: 'NEXORA-UIT',
+        repoName: 'be',
+        repoFullName: `NEXORA-UIT/be-${randomUUID()}`,
+      },
+    });
+
+    const boardOnlyActivity = await prisma.cardGitActivity.create({
+      data: {
+        connectionId: connection.id,
+        cardId: null,
+        activityType: GitActivityType.COMMIT,
+        externalId: `sha-board-${randomUUID()}`,
+        title: 'chore: release prep',
+        url: 'https://github.com/NEXORA-UIT/be/commit/123',
+        occurredAt: new Date(),
+      },
+    });
+    const cardLinkedActivity = await prisma.cardGitActivity.create({
+      data: {
+        connectionId: connection.id,
+        cardId: card.id,
+        activityType: GitActivityType.PULL_REQUEST,
+        externalId: `pr-${randomUUID()}`,
+        title: 'NEX-1: implement feature',
+        url: 'https://github.com/NEXORA-UIT/be/pull/1',
+        occurredAt: new Date(),
+      },
+    });
+
+    assert.equal(boardOnlyActivity.cardId, null);
+    assert.equal(cardLinkedActivity.cardId, card.id);
+
+    const boardActivities = await prisma.cardGitActivity.findMany({
+      where: { connection: { boardId: board.id } },
+      orderBy: { createdAt: 'asc' },
+    });
+    assert.equal(boardActivities.length, 2);
+  });
+
+  it('closes joined socket automatically at exact JWT expiry without waiting for heartbeat', async () => {
+    const actor = await createActor('exact-expiry');
+    const wsWorkspace = await createWorkspace(actor.user.id, { name: 'Exact Expiry WS' });
+    workspaceIds.push(wsWorkspace.id);
+    const board = await createBoard(actor.user.id, wsWorkspace.id, { name: 'Exact Expiry Board' });
+
+    const refreshRow = await prisma.refreshToken.create({
+      data: {
+        userId: actor.user.id,
+        tokenHash: randomUUID(),
+        expiresAt: new Date(Date.now() + 60_000),
+      },
+    });
+    const shortJwt = await new SignJWT({ userId: actor.user.id, refreshTokenId: refreshRow.id })
+      .setProtectedHeader({ alg: 'HS256' })
+      .setExpirationTime('1s')
+      .sign(authConfig.accessSecret);
+
+    const socket = new WebSocket(`ws://127.0.0.1:${wsPort}/realtime?token=${shortJwt}`);
+    await new Promise<void>((resolve, reject) => {
+      socket.once('open', () => resolve());
+      socket.once('error', reject);
+    });
+
+    const joined = new Promise<void>((resolve) => {
+      socket.once('message', (raw) => {
+        const msg = JSON.parse(raw.toString()) as { event: string };
+        if (msg.event === 'JOINED_BOARD') resolve();
+      });
+    });
+    socket.send(JSON.stringify({ action: 'JOIN_BOARD', boardId: board.id }));
+    await joined;
+
+    const receivedAfterExpiry: string[] = [];
+    socket.on('message', (raw) => {
+      receivedAfterExpiry.push(raw.toString());
+    });
+
+    const closed = new Promise<number>((resolve) => {
+      socket.once('close', (code) => resolve(code));
+    });
+    assert.equal(await closed, 4401);
+
+    await emitBoardChange(board.id, 'CARD_UPDATED');
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(receivedAfterExpiry.length, 0);
+  });
+});
+
+describe('WS-0 JOIN/LEAVE Race Guard', () => {
+  const userIds: string[] = [];
+  const workspaceIds: string[] = [];
+  let raceServer: Server;
+  let racePort: number;
+  let releaseJoinCheck: (() => void) | null = null;
+  let joinCheckStarted: (() => void) | null = null;
+
+  before(async () => {
+    raceServer = http.createServer(app);
+    initRealtimeWebSocket(raceServer, {
+      checkBoardAccess: async () => {
+        joinCheckStarted?.();
+        await new Promise<void>((resolve) => {
+          releaseJoinCheck = resolve;
+        });
+      },
+    });
+    raceServer.listen(0);
+    await new Promise<void>((resolve) => raceServer.once('listening', resolve));
+    const address = raceServer.address();
+    if (!address || typeof address === 'string') throw new Error('Race server did not bind port');
+    racePort = address.port;
+  });
+
+  after(async () => {
+    await closeRealtimeWebSocket();
+    if (workspaceIds.length > 0) {
+      await prisma.workspace.deleteMany({ where: { id: { in: workspaceIds } } });
+    }
+    if (userIds.length > 0) {
+      await prisma.user.deleteMany({ where: { id: { in: userIds } } });
+    }
+    await new Promise<void>((resolve) => raceServer.close(() => resolve()));
+    await prisma.$disconnect();
+  });
+
+  it('ignores stale JOIN_BOARD completion when LEAVE_BOARD arrived while awaiting DB', async () => {
+    const user = await prisma.user.create({
+      data: { email: `race-${randomUUID()}@ws0-fix.test`, fullName: 'Race User' },
+    });
+    userIds.push(user.id);
+    const tokens = await issueTokens(user.id);
+    const wsWorkspace = await createWorkspace(user.id, { name: 'Race WS' });
+    workspaceIds.push(wsWorkspace.id);
+    const board = await createBoard(user.id, wsWorkspace.id, { name: 'Race Board' });
+
+    const socket = new WebSocket(`ws://127.0.0.1:${racePort}/realtime?token=${tokens.accessToken}`);
+    await new Promise<void>((resolve, reject) => {
+      socket.once('open', () => resolve());
+      socket.once('error', reject);
+    });
+
+    const startedPromise = new Promise<void>((resolve) => {
+      joinCheckStarted = resolve;
+    });
+    const events: string[] = [];
+    socket.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString()) as { event: string };
+      events.push(msg.event);
+    });
+
+    socket.send(JSON.stringify({ action: 'JOIN_BOARD', boardId: board.id }));
+    await startedPromise;
+
+    socket.send(JSON.stringify({ action: 'LEAVE_BOARD', boardId: board.id }));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.ok(events.includes('LEFT_BOARD'));
+
+    releaseJoinCheck?.();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    assert.equal(connectionRegistry.getSocketsInBoard(board.id).length, 0);
+    assert.ok(!events.includes('JOINED_BOARD'));
+
+    await emitBoardChange(board.id, 'CARD_CREATED');
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.ok(!events.includes('BOARD_CHANGED'));
+
+    socket.close();
   });
 });
