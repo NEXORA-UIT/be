@@ -2,12 +2,7 @@ name: nexora
 
 services:
   postgres:
-    image: nexora-postgres:17-alpine-pgvector-0.8.7
-    build:
-      context: ./pgvector
-      dockerfile: Dockerfile
-      args:
-        PGVECTOR_VERSION: '0.8.7'
+    image: pgvector/pgvector:0.8.7-pg17-trixie
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-nexora}
       POSTGRES_USER: ${POSTGRES_USER:-nexora}

@@ -59,12 +59,56 @@ enum AppointmentProvenance {
   RECORDED
 }
 
+enum SystemRole {
+  USER
+  SYSTEM_ADMIN
+}
+
+enum DocumentStatus {
+  PENDING
+  PROCESSING
+  READY
+  FAILED
+}
+
+enum GitActivityType {
+  COMMIT
+  PULL_REQUEST
+}
+
+enum AiMessageRole {
+  USER
+  ASSISTANT
+  SYSTEM
+}
+
+enum AiProposalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  EXPIRED
+}
+
+enum AiActionType {
+  CREATE_CARD
+  UPDATE_CARD
+  MOVE_CARD
+  ASSIGN_CARD
+  CREATE_TASK
+  ADD_DEPENDENCY
+  ARCHIVE_CARD
+}
+
 model User {
   id                           String                @id @default(uuid()) @db.Uuid
   email                        String                @unique
   passwordHash                 String?
   fullName                     String
   avatarUrl                    String?
+  systemRole                   SystemRole            @default(USER)
+  headline                     String?
+  skills                       String[]              @default([])
+  bio                          String?
   status                       UserStatus            @default(ACTIVE)
   createdAt                    DateTime              @default(now()) @db.Timestamptz(3)
   updatedAt                    DateTime              @updatedAt @db.Timestamptz(3)
@@ -84,6 +128,11 @@ model User {
   dueReminders                 CardDueReminder[]
   notificationsSent            Notification[]        @relation("NotificationActor")
   quickNotes                   QuickNote[]
+  knowledgeDocuments           KnowledgeDocument[]
+  githubConnections            GitHubConnection[]
+  aiConversations              AiConversation[]
+  aiProposalsRequested         AiProposal[]          @relation("AiProposalRequester")
+  aiProposalsDecided           AiProposal[]          @relation("AiProposalDecider")
 }
 
 model RefreshToken {
@@ -104,6 +153,9 @@ model OAuthAccount {
   provider          OAuthProvider
   providerAccountId String
   providerEmail     String?
+  providerUsername  String?
+  encryptedAccessToken String?
+  tokenScopes       String[]      @default([])
   createdAt         DateTime      @default(now()) @db.Timestamptz(3)
   updatedAt         DateTime      @updatedAt @db.Timestamptz(3)
   user              User          @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -196,8 +248,12 @@ model Board {
   cards         Card[]
   labels        Label[]
   activityLogs  ActivityLog[]
-  notifications Notification[]
-  cardCounter   Int               @default(0)
+  notifications      Notification[]
+  cardCounter        Int                 @default(0)
+  knowledgeDocuments KnowledgeDocument[]
+  githubConnections  GitHubConnection[]
+  aiConversations    AiConversation[]
+  aiProposals        AiProposal[]
 
   @@index([workspaceId])
 }
@@ -265,6 +321,7 @@ model Card {
   notifications   Notification[]
   dueReminders    CardDueReminder[]
   sourceQuickNote QuickNote?
+  gitActivities   CardGitActivity[]
 
   @@unique([boardId, cardKey])
   @@index([boardId])
@@ -439,4 +496,154 @@ model QuickNote {
   convertedCard   Card?     @relation(fields: [convertedCardId], references: [id], onDelete: SetNull)
 
   @@index([userId, createdAt])
+}
+
+model KnowledgeDocument {
+  id                   String          @id @default(uuid()) @db.Uuid
+  boardId              String          @map("board_id") @db.Uuid
+  uploadedBy           String          @map("uploaded_by") @db.Uuid
+  fileName             String          @map("file_name") @db.VarChar(255)
+  storageKey           String          @map("storage_key") @db.VarChar(512)
+  mimeType             String          @map("mime_type") @db.VarChar(128)
+  fileSize             BigInt          @map("file_size")
+  checksum             String          @db.VarChar(64)
+  status               DocumentStatus  @default(PENDING)
+  processingToken      String?         @map("processing_token") @db.Uuid
+  processingGeneration String?         @map("processing_generation") @db.Uuid
+  chunkCount           Int             @default(0) @map("chunk_count")
+  deletedAt            DateTime?       @map("deleted_at") @db.Timestamptz(3)
+  metadata             Json            @default("{}") @db.JsonB
+  createdAt            DateTime        @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt            DateTime        @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+  board                Board           @relation(fields: [boardId], references: [id], onDelete: Cascade)
+  uploader             User            @relation(fields: [uploadedBy], references: [id], onDelete: Restrict)
+  chunks               DocumentChunk[]
+
+  @@index([boardId], map: "idx_documents_board_id")
+  @@index([status], map: "idx_documents_status")
+  @@index([boardId, deletedAt], map: "idx_documents_board_deleted_at")
+  @@map("documents")
+}
+
+model DocumentChunk {
+  id          String                      @id @default(uuid()) @db.Uuid
+  documentId  String                      @map("document_id") @db.Uuid
+  chunkIndex  Int                         @map("chunk_index")
+  content     String                      @db.Text
+  pageNumber  Int?                        @map("page_number")
+  startOffset Int?                        @map("start_offset")
+  endOffset   Int?                        @map("end_offset")
+  embedding   Unsupported("vector(1024)")
+  metadata    Json                        @default("{}") @db.JsonB
+  createdAt   DateTime                    @default(now()) @map("created_at") @db.Timestamptz(3)
+  document    KnowledgeDocument           @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@unique([documentId, chunkIndex], map: "uk_document_chunks_doc_chunk_idx")
+  @@map("document_chunks")
+}
+
+model GitHubConnection {
+  id            String            @id @default(uuid()) @db.Uuid
+  boardId       String            @db.Uuid
+  connectedBy   String            @db.Uuid
+  repoOwner     String
+  repoName      String
+  repoFullName  String
+  webhookId     BigInt?
+  webhookSecret String?
+  webhookStatus String            @default("PENDING")
+  lastSyncedAt  DateTime?         @db.Timestamptz(3)
+  createdAt     DateTime          @default(now()) @db.Timestamptz(3)
+  updatedAt     DateTime          @updatedAt @db.Timestamptz(3)
+  board         Board             @relation(fields: [boardId], references: [id], onDelete: Cascade)
+  connector     User              @relation(fields: [connectedBy], references: [id], onDelete: Restrict)
+  activities    CardGitActivity[]
+
+  @@unique([boardId, repoFullName])
+  @@index([boardId])
+}
+
+model CardGitActivity {
+  id              String           @id @default(uuid()) @db.Uuid
+  connectionId    String           @db.Uuid
+  cardId          String           @db.Uuid
+  activityType    GitActivityType
+  externalId      String
+  title           String
+  url             String
+  authorName      String?
+  authorAvatarUrl String?
+  branchName      String?
+  prState         String?
+  occurredAt      DateTime         @db.Timestamptz(3)
+  metadata        Json             @default("{}") @db.JsonB
+  createdAt       DateTime         @default(now()) @db.Timestamptz(3)
+  connection      GitHubConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  card            Card             @relation(fields: [cardId], references: [id], onDelete: Cascade)
+
+  @@unique([connectionId, activityType, externalId])
+  @@index([cardId, occurredAt])
+}
+
+model AiConversation {
+  id        String       @id @default(uuid()) @db.Uuid
+  boardId   String       @db.Uuid
+  userId    String       @db.Uuid
+  title     String?
+  createdAt DateTime     @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime     @updatedAt @db.Timestamptz(3)
+  board     Board        @relation(fields: [boardId], references: [id], onDelete: Cascade)
+  user      User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  messages  AiMessage[]
+  proposals AiProposal[]
+
+  @@index([boardId, userId, updatedAt])
+}
+
+model AiMessage {
+  id             String         @id @default(uuid()) @db.Uuid
+  conversationId String         @db.Uuid
+  role           AiMessageRole
+  content        String         @db.Text
+  citations      Json?          @db.JsonB
+  toolCalls      Json?          @db.JsonB
+  createdAt      DateTime       @default(now()) @db.Timestamptz(3)
+  conversation   AiConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
+}
+
+model AiProposal {
+  id                  String           @id @default(uuid()) @db.Uuid
+  boardId             String           @db.Uuid
+  conversationId      String?          @db.Uuid
+  requestedBy         String           @db.Uuid
+  decidedBy           String?          @db.Uuid
+  actionType        AiActionType
+  status              AiProposalStatus @default(PENDING)
+  summary             String
+  payloadJson         Json             @db.JsonB
+  targetSnapshotsJson Json?            @db.JsonB
+  idempotencyKey      String?          @unique
+  decisionResultJson  Json?            @db.JsonB
+  expiresAt           DateTime         @db.Timestamptz(3)
+  decidedAt           DateTime?        @db.Timestamptz(3)
+  createdAt           DateTime         @default(now()) @db.Timestamptz(3)
+  updatedAt           DateTime         @updatedAt @db.Timestamptz(3)
+  board               Board            @relation(fields: [boardId], references: [id], onDelete: Cascade)
+  conversation        AiConversation?  @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+  requester           User             @relation("AiProposalRequester", fields: [requestedBy], references: [id], onDelete: Restrict)
+  decider             User?            @relation("AiProposalDecider", fields: [decidedBy], references: [id], onDelete: SetNull)
+
+  @@index([boardId, status, createdAt])
+  @@index([conversationId])
+}
+
+model SystemSetting {
+  id                 String   @id @default("default")
+  isAiDisabled       Boolean  @default(false)
+  maintenanceMessage String?
+  updatedBy          String?  @db.Uuid
+  createdAt          DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt          DateTime @updatedAt @db.Timestamptz(3)
 }
