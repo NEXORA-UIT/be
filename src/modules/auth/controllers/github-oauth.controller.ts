@@ -16,8 +16,7 @@ export async function startGitHubOAuthController(request: Request, response: Res
       ? {
           mode: typeof request.query.mode === 'string' ? request.query.mode : undefined,
           boardId: typeof request.query.boardId === 'string' ? request.query.boardId : undefined,
-          returnTo:
-            typeof request.query.returnTo === 'string' ? request.query.returnTo : undefined,
+          returnTo: typeof request.query.returnTo === 'string' ? request.query.returnTo : undefined,
         }
       : {
           mode: body.mode,

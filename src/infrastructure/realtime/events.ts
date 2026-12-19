@@ -2,10 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { prisma } from '../database/prisma.js';
 import { broadcastToBoard, sendToUser } from '../websocket/broadcaster.service.js';
 import { connectionRegistry } from '../websocket/connection.registry.js';
-import {
-  REALTIME_EVENTS,
-  type AiProposalUpdatedPayload,
-} from '../websocket/websocket.types.js';
+import { REALTIME_EVENTS, type AiProposalUpdatedPayload } from '../websocket/websocket.types.js';
 
 export type BoardChangeEvent = {
   boardId: string;
