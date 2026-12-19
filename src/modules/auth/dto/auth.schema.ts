@@ -21,11 +21,13 @@ export const resetPasswordSchema = z.strictObject({
   newPassword: password,
 });
 export const verifyRegistrationSchema = z.strictObject({ token: z.string().min(1) });
+const localAvatarPath = z.string().regex(/^\/api\/v1\/auth\/avatars\/[0-9a-fA-F-]+$/);
+
 export const updateProfileSchema = z
   .strictObject({
     fullName: z.string().trim().min(1).max(100).optional(),
     avatarUrl: z
-      .url({ protocol: /^https?$/ })
+      .union([z.url({ protocol: /^https?$/ }), localAvatarPath])
       .nullable()
       .optional(),
   })

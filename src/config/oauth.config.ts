@@ -19,6 +19,11 @@ export const oauthConfig = {
   // "http://localhost:5173/oauth/callback/google".
   googleRedirectUri: process.env.GOOGLE_REDIRECT_URI,
 
+  // GitHub OAuth Web App (1 Callback URI dùng chung cho login & connect_repo)
+  githubClientId: process.env.GITHUB_CLIENT_ID,
+  githubClientSecret: process.env.GITHUB_CLIENT_SECRET,
+  githubRedirectUri: process.env.GITHUB_REDIRECT_URI,
+
   // Số giây loginToken/state được giữ trong Redis. Ví dụ 600 = 10 phút.
   stateTtlSeconds: parseStateTtl(process.env.OAUTH_STATE_TTL_SECONDS),
 };

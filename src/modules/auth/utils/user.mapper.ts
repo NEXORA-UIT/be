@@ -3,6 +3,10 @@ type ProfileUser = {
   email: string;
   fullName: string;
   avatarUrl: string | null;
+  systemRole: string;
+  headline: string | null;
+  skills: string[];
+  bio: string | null;
   status: string;
   createdAt: Date;
   updatedAt: Date;
