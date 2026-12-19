@@ -5,6 +5,8 @@ import { errorMiddleware } from './shared/middlewares/error.middleware.js';
 import { realtimeMutationMiddleware } from './infrastructure/realtime/realtime-mutation.middleware.js';
 
 export const app = express();
+// GitHub webhook HMAC needs the exact raw bytes: mount raw parser BEFORE express.json().
+app.use('/api/v1/github/webhooks', express.raw({ type: 'application/json', limit: '2mb' }));
 const parseJson = express.json({ limit: '32kb' });
 app.use(parseJson);
 

@@ -555,6 +555,8 @@ model GitHubConnection {
   repoFullName  String
   webhookId     BigInt?
   webhookSecret String?
+  accessTokenEncrypted String?
+  defaultBranch String?
   webhookStatus String            @default("PENDING")
   lastSyncedAt  DateTime?         @db.Timestamptz(3)
   createdAt     DateTime          @default(now()) @db.Timestamptz(3)
