@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import base64
 import importlib.util
+import os
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+
+os.environ.setdefault("PROMPT_FIREWALL_ALLOW_UNAUTHENTICATED", "true")
 
 APP_PATH = Path(__file__).resolve().parent.parent / "prompt-firewall" / "app.py"
 spec = importlib.util.spec_from_file_location("prompt_firewall_app", APP_PATH)
@@ -153,16 +156,52 @@ def test_dlp_redacts_uris_and_aws_key() -> None:
     assert "[REDACTED_AWS_KEY]" in data["redacted_text"]
 
 
-def test_optional_api_key_auth(monkeypatch) -> None:
+def test_api_key_auth_fail_closed_and_validation(monkeypatch) -> None:
+    # Fail-closed when key is unset and allow_unauthenticated is false
+    monkeypatch.delenv("PROMPT_FIREWALL_API_KEY", raising=False)
+    monkeypatch.setenv("PROMPT_FIREWALL_ALLOW_UNAUTHENTICATED", "false")
+    missing_key = client.post("/v1/scan/input", json={"text": "hello", "source": "user"})
+    assert missing_key.status_code == 503
+
+    # Valid / invalid / non-ASCII header checks when key is configured
     monkeypatch.setenv("PROMPT_FIREWALL_API_KEY", "unit-test-secret-key")
     unauth = client.post("/v1/scan/input", json={"text": "hello", "source": "user"})
     assert unauth.status_code == 401
+    invalid = client.post(
+        "/v1/scan/input",
+        json={"text": "hello", "source": "user"},
+        headers={"X-Firewall-Key": "wrong-key"},
+    )
+    assert invalid.status_code == 401
+    # Call verify_api_key directly for non-ASCII input since httpx rejects non-ASCII header str
+    import pytest
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as exc_info:
+        fw_module.verify_api_key("khóa-không-ascii")
+    assert exc_info.value.status_code == 401
     auth = client.post(
         "/v1/scan/input",
         json={"text": "hello", "source": "user"},
         headers={"X-Firewall-Key": "unit-test-secret-key"},
     )
     assert auth.status_code == 200
+
+
+def test_env_canary_enforcement(monkeypatch) -> None:
+    monkeypatch.setenv("PROMPT_FIREWALL_ALLOW_UNAUTHENTICATED", "true")
+    monkeypatch.delenv("PROMPT_FIREWALL_API_KEY", raising=False)
+    monkeypatch.setenv("NEXORA_CANARY_TOKEN", "ENV_CANARY_XYZ_123")
+    resp = client.post(
+        "/v1/scan/output",
+        json={"text": "leaked ENV_CANARY_XYZ_123 in output"},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["canary_leaked"] is True
+    assert data["alertTriggered"] is True
+    assert "ENV_CANARY_XYZ_123" not in data["redacted_text"]
+    assert "[REDACTED_CANARY_TOKEN]" in data["redacted_text"]
 
 
 def test_max_length_rejected() -> None:

@@ -1,7 +1,8 @@
 export type VaultHealthStatus = {
-  provider: 'infisical' | 'local-aes-256-gcm';
+  provider: 'infisical' | 'local-aes-256-gcm' | 'local-fallback';
   healthy: boolean;
   configured: boolean;
+  infisicalHealthy?: boolean;
 };
 
 /**
@@ -34,9 +35,10 @@ export async function getVaultHealth(fetchImpl: typeof fetch = fetch): Promise<V
 
     const localHealthy = hasValidLocalEncryptionKey();
     return {
-      provider: 'infisical',
-      healthy: localHealthy,
+      provider: localHealthy ? 'local-fallback' : 'infisical',
+      healthy: false,
       configured: true,
+      infisicalHealthy: false,
     };
   }
 
@@ -55,6 +57,10 @@ function hasValidLocalEncryptionKey(): boolean {
   if (lower.includes('replace-with-') || lower.includes('changeme') || /^0+$/.test(key)) {
     return false;
   }
-  // Standard 32-byte key in hex (64 hex chars)
-  return /^[0-9a-fA-F]{64}$/.test(key);
+  // Standard 32-byte key in hex (64 hex chars) or base64 (decodes to 32 bytes)
+  if (/^[0-9a-fA-F]{64}$/.test(key)) {
+    return true;
+  }
+  const base64Buf = Buffer.from(key, 'base64');
+  return base64Buf.length === 32 && base64Buf.toString('base64') === key;
 }

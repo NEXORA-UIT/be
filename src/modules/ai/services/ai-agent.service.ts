@@ -253,12 +253,19 @@ export async function streamAgentChat(
           continue;
         }
 
-        writeSse(response, frame.event, parsedFrame);
-
         if (frame.event === 'delta' && isJson && parsedFrame && typeof parsedFrame === 'object') {
           const text = (parsedFrame as { text?: unknown }).text;
-          if (typeof text === 'string') accumulatedDelta += text;
-        } else if (frame.event === 'error') {
+          if (typeof text === 'string') {
+            accumulatedDelta += text;
+          }
+          // Hold raw delta chunks until full output passes scanOutputWithFirewall
+          // so split secrets/PEM/JWT/canary across chunks cannot leak.
+          continue;
+        }
+
+        writeSse(response, frame.event, parsedFrame);
+
+        if (frame.event === 'error') {
           hadError = true;
         }
       }
@@ -277,21 +284,63 @@ export async function streamAgentChat(
         });
       }
       const answerText = redactSecrets(firewallScan.redactedText);
-      writeSse(response, 'done', {
-        ...donePayload,
-        answer: answerText,
-      });
-      const citations = Array.isArray(donePayload.citations)
-        ? (donePayload.citations as Prisma.InputJsonValue)
-        : Prisma.JsonNull;
-      const toolCalls = Array.isArray(donePayload.tool_calls)
-        ? (donePayload.tool_calls as Prisma.InputJsonValue)
-        : Prisma.JsonNull;
-      const upstreamProposals = Array.isArray(donePayload.proposed_actions)
+
+      const scanJsonField = async <T>(field: T): Promise<T> => {
+        if (field === undefined || field === null) return field;
+        const serialized = JSON.stringify(field);
+        const scan = await scanOutputWithFirewall(serialized, fetchImpl);
+        if (scan.alertTriggered || scan.canaryLeaked) {
+          console.warn('[security] prompt-firewall structured output alert', {
+            boardId,
+            userId,
+            alertTriggered: scan.alertTriggered,
+            canaryLeaked: scan.canaryLeaked,
+          });
+        }
+        try {
+          return redactJsonValue(JSON.parse(scan.redactedText)) as T;
+        } catch {
+          return redactJsonValue(field) as T;
+        }
+      };
+
+      const scannedCitations = Array.isArray(donePayload.citations)
+        ? await scanJsonField(donePayload.citations)
+        : undefined;
+      const scannedToolCalls = Array.isArray(donePayload.tool_calls)
+        ? await scanJsonField(donePayload.tool_calls)
+        : undefined;
+      const rawUpstreamProposals = Array.isArray(donePayload.proposed_actions)
         ? donePayload.proposed_actions
         : Array.isArray(donePayload.proposals)
           ? donePayload.proposals
-          : [];
+          : undefined;
+      const scannedProposals = rawUpstreamProposals
+        ? await scanJsonField(rawUpstreamProposals)
+        : undefined;
+
+      if (answerText) {
+        writeSse(response, 'delta', { text: answerText });
+      }
+      const safeDonePayload: Record<string, unknown> = {
+        ...donePayload,
+        answer: answerText,
+        ...(scannedCitations !== undefined ? { citations: scannedCitations } : {}),
+        ...(scannedToolCalls !== undefined ? { tool_calls: scannedToolCalls } : {}),
+        ...(Array.isArray(donePayload.proposed_actions)
+          ? { proposed_actions: scannedProposals ?? [] }
+          : Array.isArray(donePayload.proposals)
+            ? { proposals: scannedProposals ?? [] }
+            : {}),
+      };
+      writeSse(response, 'done', safeDonePayload);
+      const citations = Array.isArray(scannedCitations)
+        ? (scannedCitations as Prisma.InputJsonValue)
+        : Prisma.JsonNull;
+      const toolCalls = Array.isArray(scannedToolCalls)
+        ? (scannedToolCalls as Prisma.InputJsonValue)
+        : Prisma.JsonNull;
+      const upstreamProposals = scannedProposals ?? [];
       const rawProposals = canPropose ? (upstreamProposals as UpstreamProposal[]) : [];
 
       const { resolvedConversationId, assistantMessageId, proposalIds } = await prisma.$transaction(

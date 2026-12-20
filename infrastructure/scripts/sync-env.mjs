@@ -55,6 +55,8 @@ const SERVICE_MANIFEST = {
     'PROMPT_FIREWALL_URL',
     'PROMPT_FIREWALL_API_KEY',
     'PROMPT_FIREWALL_FAIL_CLOSED',
+    'LITELLM_BASE_URL',
+    'NEXORA_CANARY_TOKEN',
     'INFISICAL_SITE_URL',
     'INFISICAL_TOKEN',
   ],
@@ -74,7 +76,7 @@ const SERVICE_MANIFEST = {
   ],
   'frontend/.env.local': [
     'VITE_API_BASE_URL',
-    'VITE_WS_URL',
+    'VITE_SOCKET_URL',
   ],
   'backend/infrastructure/security-plane/.env': [
     'GEMINI_API_KEY',
@@ -124,6 +126,7 @@ for (const key of SERVICE_MANIFEST['frontend/.env.local']) {
 }
 
 let missingCount = 0;
+const preparedTargets = [];
 for (const [relTarget, keys] of Object.entries(SERVICE_MANIFEST)) {
   const present = [];
   const missing = [];
@@ -139,8 +142,16 @@ for (const [relTarget, keys] of Object.entries(SERVICE_MANIFEST)) {
     `[${isApply ? 'SYNC' : 'CHECK'}] ${relTarget}: ${present.length}/${keys.length} keys` +
       (missing.length ? ` (missing: ${missing.join(', ')})` : ' (complete)'),
   );
+  preparedTargets.push({ relTarget, present });
+}
 
-  if (isApply) {
+if (missingCount > 0) {
+  console.error(`[FAIL] ${path.basename(sourceFile)} is missing ${missingCount} required manifest keys.`);
+  process.exit(1);
+}
+
+if (isApply) {
+  for (const { relTarget, present } of preparedTargets) {
     const absTarget = path.join(ROOT, relTarget);
     fs.mkdirSync(path.dirname(absTarget), { recursive: true });
     if (fs.existsSync(absTarget)) {
@@ -153,10 +164,5 @@ for (const [relTarget, keys] of Object.entries(SERVICE_MANIFEST)) {
     ].join('\n');
     fs.writeFileSync(absTarget, header + present.join('\n') + '\n', 'utf8');
   }
-}
-
-if (missingCount > 0) {
-  console.error(`[FAIL] ${path.basename(sourceFile)} is missing ${missingCount} required manifest keys.`);
-  process.exit(1);
 }
 console.log(`[OK] Centralized env ${isApply ? 'sync' : 'check'} completed cleanly (root: ${ROOT}).`);

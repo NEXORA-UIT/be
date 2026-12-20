@@ -6,7 +6,7 @@ type FirewallScanResponse = {
   findings?: string[];
 };
 
-function buildFirewallHeaders(): Record<string, string> {
+export function buildFirewallHeaders(): Record<string, string> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   const apiKey = process.env.PROMPT_FIREWALL_API_KEY?.trim();
   if (apiKey) {
@@ -65,6 +65,13 @@ export async function assertPromptSafe(
   try {
     data = (await res.json()) as FirewallScanResponse;
   } catch {
+    if (failClosed) {
+      throw new AppError(
+        503,
+        'SECURITY_FIREWALL_UNAVAILABLE',
+        'Prompt security firewall returned malformed JSON',
+      );
+    }
     return;
   }
 
@@ -144,6 +151,13 @@ export async function scanOutputWithFirewall(
   try {
     data = (await res.json()) as FirewallOutputScanResponse;
   } catch {
+    if (failClosed) {
+      throw new AppError(
+        503,
+        'SECURITY_FIREWALL_UNAVAILABLE',
+        'Prompt security firewall returned malformed JSON',
+      );
+    }
     return fallback;
   }
 

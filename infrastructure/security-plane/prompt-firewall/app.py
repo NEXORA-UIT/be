@@ -46,8 +46,17 @@ if ENABLE_LLM_GUARD:
 def verify_api_key(x_firewall_key: Optional[str] = Header(default=None, alias="X-Firewall-Key")) -> None:
     expected = os.getenv("PROMPT_FIREWALL_API_KEY", FIREWALL_API_KEY).strip()
     if not expected:
-        return
-    if not x_firewall_key or not hmac.compare_digest(x_firewall_key, expected):
+        allow_unauth = os.getenv("PROMPT_FIREWALL_ALLOW_UNAUTHENTICATED", "false").lower() == "true"
+        if allow_unauth:
+            return
+        raise HTTPException(
+            status_code=503,
+            detail="PROMPT_FIREWALL_API_KEY is not configured",
+        )
+    if not x_firewall_key or not hmac.compare_digest(
+        x_firewall_key.encode("utf-8"),
+        expected.encode("utf-8"),
+    ):
         raise HTTPException(status_code=401, detail="Invalid or missing X-Firewall-Key")
 
 

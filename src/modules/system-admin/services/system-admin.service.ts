@@ -7,6 +7,7 @@ import {
 import { accessErrors } from '../../../shared/authorization/access.errors.js';
 import { AppError } from '../../../shared/errors/app.error.js';
 import { logoutAll } from '../../auth/services/token.service.js';
+import { buildFirewallHeaders } from '../../ai/utils/prompt-firewall.util.js';
 import { getVaultHealth } from './credential-broker.service.js';
 
 export async function getAiKillSwitch() {
@@ -253,6 +254,7 @@ export async function getSecurityOverview(fetchImpl: typeof fetch = fetch) {
     try {
       const response = await fetchImpl(`${normalizedUrl}/v1/metrics`, {
         method: 'GET',
+        headers: buildFirewallHeaders(),
         signal: AbortSignal.timeout(3_000),
       });
       if (response.ok) {
@@ -294,40 +296,55 @@ export async function panicRevokeAllTokens(
   actorUserId: string,
   options: { revokeSessions?: boolean } = {},
 ) {
+  const revokeSessions = options.revokeSessions ?? true;
   const now = new Date();
-  const { githubCount, oauthCount, revokedSessions } = await prisma.$transaction(async (tx) => {
-    const githubResult = await tx.gitHubConnection.updateMany({
-      where: {
-        OR: [
-          { accessTokenEncrypted: { not: null } },
-          { webhookSecret: { not: null } },
-          { webhookStatus: { not: 'REVOKED' } },
-        ],
-      },
-      data: {
-        accessTokenEncrypted: null,
-        webhookSecret: null,
-        webhookStatus: 'REVOKED',
-      },
-    });
-    const oauthResult = await tx.oAuthAccount.updateMany({
-      where: { accessTokenEncrypted: { not: null } },
-      data: { accessTokenEncrypted: null },
-    });
-    let sessionCount = 0;
-    if (options.revokeSessions) {
-      const sessionResult = await tx.refreshToken.updateMany({
-        where: { revokedAt: null },
-        data: { revokedAt: now },
+  const { githubCount, oauthCount, revokedSessions, affectedUserIds } = await prisma.$transaction(
+    async (tx) => {
+      const githubResult = await tx.gitHubConnection.updateMany({
+        where: {
+          OR: [
+            { accessTokenEncrypted: { not: null } },
+            { webhookSecret: { not: null } },
+            { webhookStatus: { not: 'REVOKED' } },
+          ],
+        },
+        data: {
+          accessTokenEncrypted: null,
+          webhookSecret: null,
+          webhookStatus: 'REVOKED',
+        },
       });
-      sessionCount = sessionResult.count;
-    }
-    return {
-      githubCount: githubResult.count,
-      oauthCount: oauthResult.count,
-      revokedSessions: sessionCount,
-    };
-  });
+      const oauthResult = await tx.oAuthAccount.updateMany({
+        where: { accessTokenEncrypted: { not: null } },
+        data: { accessTokenEncrypted: null },
+      });
+      let sessionCount = 0;
+      let userIds: string[] = [];
+      if (revokeSessions) {
+        const activeTokens = await tx.refreshToken.findMany({
+          where: { revokedAt: null },
+          select: { userId: true },
+          distinct: ['userId'],
+        });
+        userIds = activeTokens.map((t) => t.userId);
+        const sessionResult = await tx.refreshToken.updateMany({
+          where: { revokedAt: null },
+          data: { revokedAt: now },
+        });
+        sessionCount = sessionResult.count;
+      }
+      return {
+        githubCount: githubResult.count,
+        oauthCount: oauthResult.count,
+        revokedSessions: sessionCount,
+        affectedUserIds: userIds,
+      };
+    },
+  );
+
+  if (revokeSessions && affectedUserIds.length > 0) {
+    await Promise.allSettled(affectedUserIds.map((uid) => disconnectRealtimeUser(uid)));
+  }
 
   console.warn('[security] panic-revoke executed', {
     actorUserId,

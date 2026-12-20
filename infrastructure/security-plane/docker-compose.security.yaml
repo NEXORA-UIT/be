@@ -91,8 +91,8 @@ services:
     ports:
       - "127.0.0.1:${FIREWALL_PORT:-8090}:8090"
     environment:
-      NEXORA_CANARY_TOKEN: ${NEXORA_CANARY_TOKEN:-}
-      PROMPT_FIREWALL_API_KEY: ${PROMPT_FIREWALL_API_KEY:-}
+      NEXORA_CANARY_TOKEN: ${NEXORA_CANARY_TOKEN:?NEXORA_CANARY_TOKEN is required}
+      PROMPT_FIREWALL_API_KEY: ${PROMPT_FIREWALL_API_KEY:?PROMPT_FIREWALL_API_KEY is required}
       ENABLE_LLM_GUARD: ${ENABLE_LLM_GUARD:-false}
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8090/health')\""]
