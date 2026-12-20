@@ -68,3 +68,62 @@ export async function assertPromptSafe(
     );
   }
 }
+
+type FirewallOutputScanResponse = {
+  redacted_text?: string;
+  alertTriggered?: boolean;
+  canary_leaked?: boolean;
+};
+
+export type FirewallOutputScanResult = {
+  redactedText: string;
+  alertTriggered: boolean;
+  canaryLeaked: boolean;
+};
+
+/**
+ * Optional Zero-Trust Prompt Firewall output DLP / canary scanner.
+ * - Fail-open when `PROMPT_FIREWALL_URL` is unset or unreachable.
+ * - Callers should keep local `redactSecrets` always active alongside this hook.
+ */
+export async function scanOutputWithFirewall(
+  text: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<FirewallOutputScanResult> {
+  const fallback: FirewallOutputScanResult = {
+    redactedText: text,
+    alertTriggered: false,
+    canaryLeaked: false,
+  };
+
+  const baseUrl = process.env.PROMPT_FIREWALL_URL?.trim();
+  if (!baseUrl || !text) return fallback;
+
+  const normalizedUrl = baseUrl.replace(/\/+$/, '');
+  let res: globalThis.Response;
+  try {
+    res = await fetchImpl(`${normalizedUrl}/v1/scan/output`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text }),
+      signal: AbortSignal.timeout(3_000),
+    });
+  } catch {
+    return fallback;
+  }
+
+  if (!res.ok) return fallback;
+
+  let data: FirewallOutputScanResponse;
+  try {
+    data = (await res.json()) as FirewallOutputScanResponse;
+  } catch {
+    return fallback;
+  }
+
+  return {
+    redactedText: typeof data.redacted_text === 'string' ? data.redacted_text : text,
+    alertTriggered: Boolean(data.alertTriggered),
+    canaryLeaked: Boolean(data.canary_leaked),
+  };
+}

@@ -6,7 +6,7 @@ import { accessErrors } from '../../../shared/authorization/access.errors.js';
 import { AppError } from '../../../shared/errors/app.error.js';
 import { redactSecrets } from '../../knowledge-base/utils/secret-redaction.util.js';
 import { assertAiEnabled } from '../../system-admin/middlewares/ai-kill-switch.middleware.js';
-import { assertPromptSafe } from '../utils/prompt-firewall.util.js';
+import { assertPromptSafe, scanOutputWithFirewall } from '../utils/prompt-firewall.util.js';
 
 const PROPOSAL_TTL_MS = 24 * 60 * 60 * 1000;
 const VALID_ACTION_TYPES = new Set<string>(Object.values(AiActionType));
@@ -262,9 +262,10 @@ export async function streamAgentChat(
     }
 
     if (donePayload && !hadError && !abortController.signal.aborted) {
-      const answerText = redactSecrets(
-        typeof donePayload.answer === 'string' ? donePayload.answer : accumulatedDelta,
-      );
+      const rawAnswerText =
+        typeof donePayload.answer === 'string' ? donePayload.answer : accumulatedDelta;
+      const firewallScan = await scanOutputWithFirewall(rawAnswerText, fetchImpl);
+      const answerText = redactSecrets(firewallScan.redactedText);
       const citations = Array.isArray(donePayload.citations)
         ? (donePayload.citations as Prisma.InputJsonValue)
         : Prisma.JsonNull;

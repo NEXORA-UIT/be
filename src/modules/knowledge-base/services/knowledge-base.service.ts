@@ -20,7 +20,7 @@ import {
   validateKnowledgeBaseFile,
 } from '../utils/document-file.util.js';
 import { redactSecrets } from '../utils/secret-redaction.util.js';
-import { assertPromptSafe } from '../../ai/utils/prompt-firewall.util.js';
+import { assertPromptSafe, scanOutputWithFirewall } from '../../ai/utils/prompt-firewall.util.js';
 
 const RAG_HISTORY_CONVERSATION_TITLE = '__KB_RAG_HISTORY__';
 
@@ -375,7 +375,8 @@ export async function executeRagQuery(
     signal: input.signal,
   });
 
-  const redactedAnswer = redactSecrets(aiResult.answer ?? '');
+  const firewallScan = await scanOutputWithFirewall(aiResult.answer ?? '');
+  const redactedAnswer = redactSecrets(firewallScan.redactedText);
   const citations: RagCitationDto[] = (aiResult.citations ?? []).map((c) => ({
     chunkId: c.chunk_id,
     documentId: c.document_id,

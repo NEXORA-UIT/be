@@ -11,8 +11,10 @@ import { AppError } from '../../../shared/errors/app.error.js';
 import { requireAuth } from '../../auth/middlewares/require-auth.middleware.js';
 import {
   getAiKillSwitch,
+  getSecurityOverview,
   listAdminUsers,
   listAdminWorkspaces,
+  panicRevokeAllTokens,
   setAiKillSwitch,
   updateAdminUserStatus,
   updateWorkspaceFreeze,
@@ -144,5 +146,19 @@ systemAdminRouter.patch(
     }
     const data = await updateWorkspaceFreeze(paramUuid(request, 'id'), parsed.data.isFrozen);
     response.json({ success: true, data });
+  }),
+);
+
+systemAdminRouter.get(
+  '/security/overview',
+  wrap(async (_request, response) => {
+    response.json({ success: true, data: await getSecurityOverview() });
+  }),
+);
+
+systemAdminRouter.post(
+  '/security/panic-revoke',
+  wrap(async (_request, response) => {
+    response.json({ success: true, data: await panicRevokeAllTokens() });
   }),
 );
