@@ -65,10 +65,24 @@ export async function deleteConversation(userId: string, boardId: string, conver
   return { id: conversationId, deleted: true };
 }
 
+function redactJsonValue(value: unknown): unknown {
+  if (typeof value === 'string') return redactSecrets(value);
+  if (Array.isArray(value)) return value.map((item) => redactJsonValue(item));
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = redactJsonValue(v);
+    }
+    return out;
+  }
+  return value;
+}
+
 function writeSse(response: Response, event: string, data: unknown) {
   if (response.writableEnded) return;
-  const serialized = typeof data === 'string' ? data : JSON.stringify(data);
-  response.write(`event: ${event}\ndata: ${redactSecrets(serialized)}\n\n`);
+  const serialized =
+    typeof data === 'string' ? redactSecrets(data) : JSON.stringify(redactJsonValue(data));
+  response.write(`event: ${event}\ndata: ${serialized}\n\n`);
 }
 
 function parseSseFrames(buffer: string): {
@@ -127,33 +141,28 @@ export async function streamAgentChat(
   });
 
   let conversationId = input.conversationId;
+  let history: Array<{ role: 'user' | 'assistant'; content: string }> = [];
   if (conversationId) {
     const exists = await prisma.aiConversation.findFirst({
       where: { id: conversationId, boardId, userId },
       select: { id: true },
     });
     if (!exists) throw accessErrors.notFound('AI Conversation');
-  } else {
-    const created = await prisma.aiConversation.create({
-      data: { boardId, userId, title: input.question.slice(0, 80) },
-      select: { id: true },
-    });
-    conversationId = created.id;
-  }
 
-  const recentMessages = await prisma.aiMessage.findMany({
-    where: { conversationId },
-    orderBy: { createdAt: 'desc' },
-    take: 20,
-    select: { role: true, content: true },
-  });
-  const history = recentMessages
-    .reverse()
-    .filter((m) => m.role === AiMessageRole.USER || m.role === AiMessageRole.ASSISTANT)
-    .map((m) => ({
-      role: m.role === AiMessageRole.USER ? 'user' : 'assistant',
-      content: m.content.slice(0, 4000),
-    }));
+    const recentMessages = await prisma.aiMessage.findMany({
+      where: { conversationId },
+      orderBy: { createdAt: 'desc' },
+      take: 20,
+      select: { role: true, content: true },
+    });
+    history = recentMessages
+      .reverse()
+      .filter((m) => m.role === AiMessageRole.USER || m.role === AiMessageRole.ASSISTANT)
+      .map((m) => ({
+        role: m.role === AiMessageRole.USER ? 'user' : 'assistant',
+        content: m.content.slice(0, 4000),
+      }));
+  }
 
   const baseUrl = (process.env.AI_SERVICE_URL?.trim() || 'http://localhost:8000').replace(
     /\/+$/,
@@ -227,22 +236,25 @@ export async function streamAgentChat(
       buffer = rest;
 
       for (const frame of frames) {
-        const safeData = redactSecrets(frame.data);
-        writeSse(response, frame.event, safeData);
+        let parsedFrame: unknown = null;
+        let isJson = false;
+        try {
+          parsedFrame = redactJsonValue(JSON.parse(frame.data));
+          isJson = true;
+        } catch {
+          parsedFrame = redactSecrets(frame.data);
+        }
 
-        if (frame.event === 'delta') {
-          try {
-            const parsed = JSON.parse(safeData) as { text?: string };
-            if (typeof parsed.text === 'string') accumulatedDelta += parsed.text;
-          } catch {
-            // ignore non-JSON delta
-          }
+        writeSse(response, frame.event, parsedFrame);
+
+        if (frame.event === 'delta' && isJson && parsedFrame && typeof parsedFrame === 'object') {
+          const text = (parsedFrame as { text?: unknown }).text;
+          if (typeof text === 'string') accumulatedDelta += text;
         } else if (frame.event === 'done') {
-          try {
-            donePayload = JSON.parse(safeData) as Record<string, unknown>;
-          } catch {
-            donePayload = { answer: accumulatedDelta };
-          }
+          donePayload =
+            isJson && parsedFrame && typeof parsedFrame === 'object'
+              ? (parsedFrame as Record<string, unknown>)
+              : { answer: accumulatedDelta };
         } else if (frame.event === 'error') {
           hadError = true;
         }
@@ -266,50 +278,64 @@ export async function streamAgentChat(
           : [];
       const rawProposals = canPropose ? (upstreamProposals as UpstreamProposal[]) : [];
 
-      const { assistantMessageId, proposalIds } = await prisma.$transaction(async (tx) => {
-        await tx.aiMessage.create({
-          data: {
-            conversationId: conversationId!,
-            role: AiMessageRole.USER,
-            content: input.question,
-          },
-        });
-        const assistantMsg = await tx.aiMessage.create({
-          data: {
-            conversationId: conversationId!,
-            role: AiMessageRole.ASSISTANT,
-            content: answerText,
-            citations,
-            toolCalls,
-          },
-        });
-        const createdProposalIds: string[] = [];
-        for (const p of rawProposals) {
-          const typeCandidate = p.actionType ?? p.action_type ?? '';
-          if (!VALID_ACTION_TYPES.has(typeCandidate)) continue;
-          const payload = p.payloadJson ?? p.payload ?? {};
-          const snapshots = p.targetSnapshotsJson ?? p.targetSnapshots ?? null;
-          const created = await tx.aiProposal.create({
+      const { resolvedConversationId, assistantMessageId, proposalIds } = await prisma.$transaction(
+        async (tx) => {
+          let targetConversationId = conversationId;
+          if (!targetConversationId) {
+            const createdConv = await tx.aiConversation.create({
+              data: { boardId, userId, title: input.question.slice(0, 80) },
+              select: { id: true },
+            });
+            targetConversationId = createdConv.id;
+          }
+          await tx.aiMessage.create({
             data: {
-              boardId,
-              conversationId: conversationId!,
-              requestedBy: userId,
-              actionType: typeCandidate as AiActionType,
-              status: AiProposalStatus.PENDING,
-              summary: redactSecrets(p.summary ?? `AI proposed ${typeCandidate}`).slice(0, 500),
-              payloadJson: payload as Prisma.InputJsonValue,
-              ...(snapshots ? { targetSnapshotsJson: snapshots as Prisma.InputJsonValue } : {}),
-              expiresAt: new Date(Date.now() + PROPOSAL_TTL_MS),
+              conversationId: targetConversationId,
+              role: AiMessageRole.USER,
+              content: input.question,
             },
-            select: { id: true },
           });
-          createdProposalIds.push(created.id);
-        }
-        return { assistantMessageId: assistantMsg.id, proposalIds: createdProposalIds };
-      });
+          const assistantMsg = await tx.aiMessage.create({
+            data: {
+              conversationId: targetConversationId,
+              role: AiMessageRole.ASSISTANT,
+              content: answerText,
+              citations,
+              toolCalls,
+            },
+          });
+          const createdProposalIds: string[] = [];
+          for (const p of rawProposals) {
+            const typeCandidate = p.actionType ?? p.action_type ?? '';
+            if (!VALID_ACTION_TYPES.has(typeCandidate)) continue;
+            const payload = p.payloadJson ?? p.payload ?? {};
+            const snapshots = p.targetSnapshotsJson ?? p.targetSnapshots ?? null;
+            const created = await tx.aiProposal.create({
+              data: {
+                boardId,
+                conversationId: targetConversationId,
+                requestedBy: userId,
+                actionType: typeCandidate as AiActionType,
+                status: AiProposalStatus.PENDING,
+                summary: redactSecrets(p.summary ?? `AI proposed ${typeCandidate}`).slice(0, 500),
+                payloadJson: payload as Prisma.InputJsonValue,
+                ...(snapshots ? { targetSnapshotsJson: snapshots as Prisma.InputJsonValue } : {}),
+                expiresAt: new Date(Date.now() + PROPOSAL_TTL_MS),
+              },
+              select: { id: true },
+            });
+            createdProposalIds.push(created.id);
+          }
+          return {
+            resolvedConversationId: targetConversationId,
+            assistantMessageId: assistantMsg.id,
+            proposalIds: createdProposalIds,
+          };
+        },
+      );
 
       writeSse(response, 'persisted', {
-        conversationId,
+        conversationId: resolvedConversationId,
         messageId: assistantMessageId,
         proposalIds,
       });

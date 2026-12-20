@@ -100,6 +100,7 @@ async function handleCardsSearch(request: Request, response: Response) {
   const isOverdueRaw = typeof request.query.is_overdue === 'string' ? request.query.is_overdue : '';
 
   const now = new Date();
+  const andClauses: Record<string, unknown>[] = [];
   const where: Record<string, unknown> = {
     boardId,
     deletedAt: null,
@@ -107,11 +108,13 @@ async function handleCardsSearch(request: Request, response: Response) {
   };
 
   if (query) {
-    where.OR = [
-      { title: { contains: query, mode: 'insensitive' } },
-      { cardKey: { contains: query, mode: 'insensitive' } },
-      { description: { contains: query, mode: 'insensitive' } },
-    ];
+    andClauses.push({
+      OR: [
+        { title: { contains: query, mode: 'insensitive' } },
+        { cardKey: { contains: query, mode: 'insensitive' } },
+        { description: { contains: query, mode: 'insensitive' } },
+      ],
+    });
   }
   if (
     statusGroupRaw &&
@@ -129,11 +132,16 @@ async function handleCardsSearch(request: Request, response: Response) {
       statusGroup: { not: ListStatusGroup.DONE },
     };
   } else if (isOverdueRaw === 'false') {
-    where.OR = [
-      { dueDate: null },
-      { dueDate: { gte: now } },
-      { list: { statusGroup: ListStatusGroup.DONE } },
-    ];
+    andClauses.push({
+      OR: [
+        { dueDate: null },
+        { dueDate: { gte: now } },
+        { list: { statusGroup: ListStatusGroup.DONE } },
+      ],
+    });
+  }
+  if (andClauses.length > 0) {
+    where.AND = andClauses;
   }
 
   const [totalCount, cards] = await Promise.all([
@@ -196,16 +204,23 @@ aiInternalBoardRouter.get(
     if (!parsedLimit.success) throw new AppError(400, 'VALIDATION_ERROR', 'limit must be 1..50');
     const limit = parsedLimit.data;
     const query = typeof request.query.query === 'string' ? request.query.query.trim() : '';
+    const requestedUserIdRaw =
+      typeof request.query.user_id === 'string' ? request.query.user_id.trim() : '';
+    const requestedUserId = uuid.safeParse(requestedUserIdRaw).success ? requestedUserIdRaw : null;
 
-    const memberIds = board.memberships.map((m) => m.userId);
-    if (!memberIds.length) {
-      response.json({ board_id: boardId, items: [], total_count: 0, truncated: false });
-      return;
+    const memberIds = new Set(board.memberships.map((m) => m.userId));
+    // Scope strictly to board-linked notes (converted to cards on this board) plus,
+    // when an explicit board-member user_id is passed, that requesting user's own unconverted notes.
+    // Never leak other members' personal unconverted QuickNotes.
+    const scopeOr: Record<string, unknown>[] = [
+      { convertedCard: { boardId, deletedAt: null } },
+    ];
+    if (requestedUserId && memberIds.has(requestedUserId)) {
+      scopeOr.push({ userId: requestedUserId, convertedAt: null });
     }
 
     const where = {
-      userId: { in: memberIds },
-      convertedAt: null,
+      OR: scopeOr,
       ...(query ? { content: { contains: query, mode: 'insensitive' as const } } : {}),
     };
 

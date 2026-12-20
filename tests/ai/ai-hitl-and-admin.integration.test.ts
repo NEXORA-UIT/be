@@ -206,12 +206,29 @@ describe('WS-4 AI/HITL (be#12) & WS-5 System Admin + TC-HITL-01..06 (be#13)', ()
     };
     assert.equal(cardsSearch.board_id, board.id);
 
-    const notes = (await (await internal('quick-notes?query=pgvector')).json()) as {
+    // Without user_id, personal unconverted QuickNotes of members are NOT leaked
+    const leakedNotes = (await (await internal('quick-notes?query=pgvector')).json()) as {
       board_id: string;
       items: Array<{ content: string }>;
     };
-    assert.equal(notes.board_id, board.id);
-    assert.equal(notes.items.length, 1);
+    assert.equal(leakedNotes.board_id, board.id);
+    assert.equal(leakedNotes.items.length, 0);
+
+    // With explicit requesting board member user_id, their own unconverted note is returned
+    const scopedNotes = (await (
+      await internal(`quick-notes?query=pgvector&user_id=${member.user.id}`)
+    ).json()) as {
+      board_id: string;
+      items: Array<{ content: string }>;
+    };
+    assert.equal(scopedNotes.board_id, board.id);
+    assert.equal(scopedNotes.items.length, 1);
+
+    // Bearer auth or AI_SERVICE_API_KEY must be rejected on internal routes
+    const bearerRes = await fetch(`${baseUrl}/internal/boards/${board.id}/summary`, {
+      headers: { authorization: 'Bearer ws4-internal-key' },
+    });
+    assert.equal(bearerRes.status, 401);
 
     const workload = (await (await internal('members-workload')).json()) as {
       board_id: string;
@@ -476,5 +493,176 @@ describe('WS-4 AI/HITL (be#12) & WS-5 System Admin + TC-HITL-01..06 (be#13)', ()
       (await prisma.workspace.findUniqueOrThrow({ where: { id: workspace.id } })).isFrozen,
       true,
     );
+  });
+
+  it('approves all 7 ai@staging proposal_tools.py payloads, prevents double-approve races, validates board members & preserves search filters', async () => {
+    const { pm, member, board, todoList } = await createFixture();
+    const inProgressList = await prisma.list.findFirstOrThrow({
+      where: { boardId: board.id, statusGroup: 'IN_PROGRESS' },
+    });
+    const outsider = await prisma.user.create({
+      data: {
+        email: `outsider-${randomUUID()}@nexora.test`,
+        fullName: 'Outsider User',
+        passwordHash: 'hashed',
+        status: UserStatus.ACTIVE,
+      },
+    });
+    userIds.push(outsider.id);
+
+    const makeProposal = (actionType: AiActionType, payloadJson: object) =>
+      prisma.aiProposal.create({
+        data: {
+          boardId: board.id,
+          requestedBy: pm.user.id,
+          actionType,
+          status: AiProposalStatus.PENDING,
+          summary: `AI staging ${actionType}`,
+          payloadJson,
+          expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+        },
+      });
+
+    const decide = (proposalId: string, body: object) =>
+      fetch(`${baseUrl}/boards/${board.id}/ai/proposals/${proposalId}/decide`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${pm.token}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify(body),
+      });
+
+    // 1. CREATE_CARD with omitted listId (falls back to TODO list) & suggestedAssigneeIds
+    const pCreate = await makeProposal(AiActionType.CREATE_CARD, {
+      title: 'Auth PKCE Card',
+      suggestedAssigneeIds: [member.user.id],
+      dueDate: '2026-12-28',
+    });
+    const resCreate = await decide(pCreate.id, { decision: 'APPROVE' });
+    assert.equal(resCreate.status, 200);
+    const createdCard = (
+      (await resCreate.json()) as { data: { result: { card: { id: string; listId: string } } } }
+    ).data.result.card;
+    assert.equal(createdCard.listId, todoList.id);
+    assert.equal(
+      await prisma.cardAssignment.count({
+        where: { cardId: createdCard.id, userId: member.user.id },
+      }),
+      1,
+    );
+
+    // 2. CREATE_CARDS_BATCH with ai@staging { items: [{ clientKey, title, suggestedAssigneeIds }] }
+    const pBatch = await makeProposal(AiActionType.CREATE_CARDS_BATCH, {
+      items: [
+        { clientKey: 'k1', title: 'Alpha Batch Card', suggestedAssigneeIds: [member.user.id] },
+        { clientKey: 'k2', title: 'Beta Batch Card' },
+      ],
+    });
+    const resBatch = await decide(pBatch.id, { decision: 'APPROVE' });
+    assert.equal(resBatch.status, 200);
+    const batchCards = (
+      (await resBatch.json()) as { data: { result: { cards: Array<{ id: string }> } } }
+    ).data.result.cards;
+    assert.equal(batchCards.length, 2);
+
+    // 3. BREAKDOWN_CARD_TASKS with ai@staging { cardId, items: [{ clientKey, title, position }] }
+    const pBreakdown = await makeProposal(AiActionType.BREAKDOWN_CARD_TASKS, {
+      cardId: createdCard.id,
+      items: [
+        { clientKey: 't2', title: 'Second Task', position: 2 },
+        { clientKey: 't1', title: 'First Task', position: 1 },
+      ],
+    });
+    assert.equal((await decide(pBreakdown.id, { decision: 'APPROVE' })).status, 200);
+    const tasks = await prisma.task.findMany({
+      where: { cardId: createdCard.id },
+      orderBy: { position: 'asc' },
+    });
+    assert.deepEqual(
+      tasks.map((t) => t.title),
+      ['First Task', 'Second Task'],
+    );
+
+    // 4. RESCHEDULE_CARD with date-only YYYY-MM-DD + monotonic updatedAt bump
+    const beforeResched = await prisma.card.findUniqueOrThrow({ where: { id: createdCard.id } });
+    const pResched = await makeProposal(AiActionType.RESCHEDULE_CARD, {
+      cardId: createdCard.id,
+      startDate: '2026-12-25',
+      dueDate: '2026-12-30',
+    });
+    assert.equal((await decide(pResched.id, { decision: 'APPROVE' })).status, 200);
+    const afterResched = await prisma.card.findUniqueOrThrow({ where: { id: createdCard.id } });
+    assert.ok(afterResched.updatedAt.getTime() > beforeResched.updatedAt.getTime());
+
+    // 5. REASSIGN_CARD rejects non-board member, accepts suggestedAssigneeIds for board member
+    const pBadReassign = await makeProposal(AiActionType.REASSIGN_CARD, {
+      cardId: createdCard.id,
+      suggestedAssigneeIds: [outsider.id],
+    });
+    assert.equal((await decide(pBadReassign.id, { decision: 'APPROVE' })).status, 400);
+
+    const pReassign = await makeProposal(AiActionType.REASSIGN_CARD, {
+      cardId: createdCard.id,
+      suggestedAssigneeIds: [pm.user.id],
+    });
+    assert.equal((await decide(pReassign.id, { decision: 'APPROVE' })).status, 200);
+    assert.equal(
+      await prisma.cardAssignment.count({ where: { cardId: createdCard.id, userId: pm.user.id } }),
+      1,
+    );
+
+    // 6. LINK_DEPENDENCIES with ai@staging { cardId, dependsOnCardIds }
+    const pLink = await makeProposal(AiActionType.LINK_DEPENDENCIES, {
+      cardId: createdCard.id,
+      dependsOnCardIds: [batchCards[0]!.id],
+    });
+    assert.equal((await decide(pLink.id, { decision: 'APPROVE' })).status, 200);
+    assert.equal(
+      await prisma.cardDependency.count({
+        where: { cardId: createdCard.id, dependsOnCardId: batchCards[0]!.id },
+      }),
+      1,
+    );
+
+    // 7. MOVE_CARD with insertion index position=0 & monotonic updatedAt
+    const pMove = await makeProposal(AiActionType.MOVE_CARD, {
+      cardId: createdCard.id,
+      targetListId: inProgressList.id,
+      position: 0,
+    });
+    assert.equal((await decide(pMove.id, { decision: 'APPROVE' })).status, 200);
+    const moved = await prisma.card.findUniqueOrThrow({ where: { id: createdCard.id } });
+    assert.equal(moved.listId, inProgressList.id);
+    assert.equal(moved.position, 1024);
+
+    // 8. Concurrent double-approve race without Idempotency-Key -> exactly 1 succeeds, 1 gets 409
+    const pRace = await makeProposal(AiActionType.CREATE_CARD, {
+      title: 'Race Condition Guard Card',
+    });
+    const [race1, race2] = await Promise.all([
+      decide(pRace.id, { decision: 'APPROVE' }),
+      decide(pRace.id, { decision: 'APPROVE' }),
+    ]);
+    const raceStatuses = [race1.status, race2.status].sort((a, b) => a - b);
+    assert.deepEqual(raceStatuses, [200, 409]);
+    assert.equal(
+      await prisma.card.count({ where: { boardId: board.id, title: 'Race Condition Guard Card' } }),
+      1,
+    );
+
+    // 9. Internal cards/search with BOTH query AND is_overdue=false preserves query filter
+    const searchRes = await fetch(
+      `${baseUrl}/internal/boards/${board.id}/cards/search?query=Alpha&is_overdue=false`,
+      { headers: { 'x-internal-service-key': 'ws4-internal-key' } },
+    );
+    assert.equal(searchRes.status, 200);
+    const searchJson = (await searchRes.json()) as {
+      cards: Array<{ title: string; list_id: string; updated_at: string }>;
+    };
+    assert.equal(searchJson.cards.length, 1);
+    assert.equal(searchJson.cards[0]!.title, 'Alpha Batch Card');
+    assert.ok(searchJson.cards[0]!.list_id);
+    assert.ok(searchJson.cards[0]!.updated_at);
   });
 });

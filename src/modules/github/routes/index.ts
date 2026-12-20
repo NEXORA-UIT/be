@@ -138,12 +138,9 @@ export function requireInternalServiceKey(
   _response: Response,
   next: NextFunction,
 ) {
-  const bearer = request.header('authorization')?.replace(/^Bearer\s+/i, '');
-  const provided = request.header('x-internal-service-key') ?? bearer ?? '';
-  const keys = [process.env.INTERNAL_SERVICE_KEY, process.env.AI_SERVICE_API_KEY].filter(
-    (key): key is string => Boolean(key),
-  );
-  if (!provided || !keys.some((key) => safeEqual(provided, key))) {
+  const provided = request.header('x-internal-service-key')?.trim() ?? '';
+  const expected = process.env.INTERNAL_SERVICE_KEY?.trim() ?? '';
+  if (!provided || !expected || !safeEqual(provided, expected)) {
     next(new AppError(401, 'UNAUTHORIZED', 'Invalid internal service key'));
     return;
   }
