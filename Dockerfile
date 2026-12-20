@@ -6,15 +6,16 @@ WORKDIR /app
 RUN apt-get update -y && apt-get install -y --no-install-recommends openssl ca-certificates && rm -rf /var/lib/apt/lists/*
 RUN corepack enable
 
-COPY package.json pnpm-lock.yaml ./
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile
 
 COPY prisma ./prisma
 COPY prisma.config.ts tsconfig.json ./
 COPY src ./src
 COPY scripts ./scripts
+COPY docs/api/openapi ./docs/api/openapi
 
-RUN npx prisma generate
+RUN DATABASE_URL="postgresql://placeholder:placeholder@localhost:5432/placeholder?schema=public" npx prisma generate
 RUN pnpm build
 
 FROM node:22-slim AS runner
@@ -28,7 +29,8 @@ COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/prisma ./prisma
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/scripts ./scripts
+COPY --from=builder /app/docs/api/openapi ./docs/api/openapi
 
 EXPOSE 3000
 
-CMD ["sh", "-c", "npx prisma db push --skip-generate && (if [ \"$SEED_DEMO\" = \"true\" ]; then npx tsx scripts/seed-demo.ts; fi) && exec node dist/server.js"]
+CMD ["sh", "-c", "echo 'CREATE EXTENSION IF NOT EXISTS vector;' | npx prisma db execute --stdin --schema=prisma/schema.prisma && npx prisma db push --skip-generate --accept-data-loss && (if [ \"$SEED_DEMO\" = \"true\" ]; then npx tsx scripts/seed-demo.ts; fi) && exec node dist/server.js"]
