@@ -6,9 +6,16 @@ export const githubOAuthStartSchema = z.strictObject({
   returnTo: z
     .string()
     .max(512)
-    .refine((value) => value.startsWith('/') && !value.startsWith('//'), {
-      message: 'returnTo phải là đường dẫn nội bộ bắt đầu bằng "/"',
-    })
+    .refine(
+      (value) =>
+        value.startsWith('/') &&
+        !value.startsWith('//') &&
+        !value.includes('\\') &&
+        !/[\x00-\x1f\x7f]/.test(value),
+      {
+        message: 'returnTo phải là đường dẫn nội bộ bắt đầu bằng "/"',
+      },
+    )
     .optional(),
 });
 

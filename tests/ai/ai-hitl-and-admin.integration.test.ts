@@ -17,6 +17,8 @@ import { prisma } from '../../src/infrastructure/database/prisma.js';
 import { issueTokens } from '../../src/modules/auth/services/token.service.js';
 import { createBoard } from '../../src/modules/boards/services/board.service.js';
 import { createWorkspace } from '../../src/modules/workspaces/services/workspace.service.js';
+import { scanOutputWithFirewall } from '../../src/modules/ai/utils/prompt-firewall.util.js';
+import { redactSecrets } from '../../src/modules/knowledge-base/utils/secret-redaction.util.js';
 
 describe('WS-4 AI/HITL (be#12) & WS-5 System Admin + TC-HITL-01..06 (be#13)', () => {
   const userIds: string[] = [];
@@ -664,5 +666,169 @@ describe('WS-4 AI/HITL (be#12) & WS-5 System Admin + TC-HITL-01..06 (be#13)', ()
     assert.equal(searchJson.cards[0]!.title, 'Alpha Batch Card');
     assert.ok(searchJson.cards[0]!.list_id);
     assert.ok(searchJson.cards[0]!.updated_at);
+  });
+
+  it('enforces RBAC on security overview, panic-revokes tokens, and scans output with firewall', async () => {
+    const { admin, member, board } = await createFixture();
+
+    // Seed an active GitHubConnection & OAuthAccount token
+    await prisma.gitHubConnection.create({
+      data: {
+        boardId: board.id,
+        connectedBy: member.user.id,
+        repoOwner: 'nexora-test',
+        repoName: `repo-${randomUUID().slice(0, 8)}`,
+        repoFullName: `nexora-test/repo-${randomUUID().slice(0, 8)}`,
+        accessTokenEncrypted: 'encrypted-test-gh-token',
+      },
+    });
+    await prisma.oAuthAccount.create({
+      data: {
+        userId: member.user.id,
+        provider: 'GITHUB',
+        providerAccountId: `gh-${randomUUID()}`,
+        accessTokenEncrypted: 'encrypted-test-oauth-token',
+      },
+    });
+
+    // 1. Non-admin gets 403
+    const memberOverview = await fetch(`${baseUrl}/system-admin/security/overview`, {
+      headers: { authorization: `Bearer ${member.token}` },
+    });
+    assert.equal(memberOverview.status, 403);
+
+    const memberRevoke = await fetch(`${baseUrl}/system-admin/security/panic-revoke`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${member.token}` },
+    });
+    assert.equal(memberRevoke.status, 403);
+
+    // 2. SYSTEM_ADMIN gets 200 with exact SOC overview shape
+    const adminOverview = await fetch(`${baseUrl}/system-admin/security/overview`, {
+      headers: { authorization: `Bearer ${admin.token}` },
+    });
+    assert.equal(adminOverview.status, 200);
+    const overviewJson = (await adminOverview.json()) as {
+      success: boolean;
+      data: {
+        firewall: { configured: boolean; reachable: boolean; metrics: unknown };
+        vault: { provider: string; healthy: boolean; configured: boolean };
+        gateway: { litellmConfigured: boolean; promptFirewallConfigured: boolean };
+        tokens: { activeGithubConnections: number; activeOAuthAccounts: number };
+      };
+    };
+    assert.equal(overviewJson.success, true);
+    assert.equal(typeof overviewJson.data.firewall.configured, 'boolean');
+    assert.equal(typeof overviewJson.data.firewall.reachable, 'boolean');
+    assert.ok(['infisical', 'local-aes-256-gcm'].includes(overviewJson.data.vault.provider));
+    assert.equal(typeof overviewJson.data.vault.healthy, 'boolean');
+    assert.equal(typeof overviewJson.data.vault.configured, 'boolean');
+    assert.equal(typeof overviewJson.data.gateway.litellmConfigured, 'boolean');
+    assert.equal(typeof overviewJson.data.gateway.promptFirewallConfigured, 'boolean');
+    assert.ok(overviewJson.data.tokens.activeGithubConnections >= 1);
+    assert.ok(overviewJson.data.tokens.activeOAuthAccounts >= 1);
+
+    // 3. SYSTEM_ADMIN panic-revoke requires { confirm: 'REVOKE_ALL' }
+    const revokeNoConfirm = await fetch(`${baseUrl}/system-admin/security/panic-revoke`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${admin.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(revokeNoConfirm.status, 400);
+
+    const revokeRes = await fetch(`${baseUrl}/system-admin/security/panic-revoke`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${admin.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ confirm: 'REVOKE_ALL' }),
+    });
+    assert.equal(revokeRes.status, 200);
+    const revokeJson = (await revokeRes.json()) as {
+      success: boolean;
+      data: { revokedGithubTokens: number; revokedOAuthTokens: number; revokedAt: string };
+    };
+    assert.equal(revokeJson.success, true);
+    assert.ok(revokeJson.data.revokedGithubTokens >= 1);
+    assert.ok(revokeJson.data.revokedOAuthTokens >= 1);
+    assert.ok(!Number.isNaN(Date.parse(revokeJson.data.revokedAt)));
+    assert.equal(
+      await prisma.gitHubConnection.count({
+        where: { boardId: board.id, accessTokenEncrypted: { not: null } },
+      }),
+      0,
+    );
+    assert.equal(
+      await prisma.gitHubConnection.count({
+        where: { boardId: board.id, webhookStatus: 'REVOKED' },
+      }),
+      1,
+    );
+    assert.equal(
+      await prisma.oAuthAccount.count({
+        where: { userId: member.user.id, accessTokenEncrypted: { not: null } },
+      }),
+      0,
+    );
+
+    // 3b. Expanded redactSecrets covers PEM, JWT, conn strings, AWS key, and canary token
+    const prevCanary = process.env.NEXORA_CANARY_TOKEN;
+    try {
+      process.env.NEXORA_CANARY_TOKEN = 'CANARY_SECRET_999';
+      assert.equal(
+        redactSecrets('-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----'),
+        '[REDACTED]',
+      );
+      assert.equal(
+        redactSecrets('eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature_part_123'),
+        '[REDACTED]',
+      );
+      assert.equal(redactSecrets('postgresql://user:pass@localhost:5432/db'), '[REDACTED]');
+      assert.equal(redactSecrets('redis://:secret@localhost:6379/0'), '[REDACTED]');
+      assert.equal(redactSecrets('AKIAIOSFODNN7EXAMPLE'), '[REDACTED]');
+      assert.equal(redactSecrets('leak CANARY_SECRET_999 end'), 'leak [REDACTED] end');
+    } finally {
+      if (prevCanary === undefined) delete process.env.NEXORA_CANARY_TOKEN;
+      else process.env.NEXORA_CANARY_TOKEN = prevCanary;
+    }
+
+    // 4. scanOutputWithFirewall: fail-open when unset, redacts when configured
+    const prevFirewallUrl = process.env.PROMPT_FIREWALL_URL;
+    try {
+      delete process.env.PROMPT_FIREWALL_URL;
+      const unsetResult = await scanOutputWithFirewall('hello world');
+      assert.deepEqual(unsetResult, {
+        redactedText: 'hello world',
+        alertTriggered: false,
+        canaryLeaked: false,
+      });
+
+      process.env.PROMPT_FIREWALL_URL = 'http://firewall.local:8090';
+      const unreachableResult = await scanOutputWithFirewall('hello', async () => {
+        throw new Error('ECONNREFUSED');
+      });
+      assert.deepEqual(unreachableResult, {
+        redactedText: 'hello',
+        alertTriggered: false,
+        canaryLeaked: false,
+      });
+
+      const scanResult = await scanOutputWithFirewall('leak NEXORA_CANARY_TEST', async () => {
+        return new Response(
+          JSON.stringify({
+            redacted_text: 'leak [REDACTED_CANARY_TOKEN]',
+            alertTriggered: true,
+            canary_leaked: true,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      });
+      assert.deepEqual(scanResult, {
+        redactedText: 'leak [REDACTED_CANARY_TOKEN]',
+        alertTriggered: true,
+        canaryLeaked: true,
+      });
+    } finally {
+      if (prevFirewallUrl === undefined) delete process.env.PROMPT_FIREWALL_URL;
+      else process.env.PROMPT_FIREWALL_URL = prevFirewallUrl;
+    }
   });
 });

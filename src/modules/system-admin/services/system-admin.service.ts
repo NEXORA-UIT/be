@@ -7,6 +7,8 @@ import {
 import { accessErrors } from '../../../shared/authorization/access.errors.js';
 import { AppError } from '../../../shared/errors/app.error.js';
 import { logoutAll } from '../../auth/services/token.service.js';
+import { buildFirewallHeaders } from '../../ai/utils/prompt-firewall.util.js';
+import { getVaultHealth } from './credential-broker.service.js';
 
 export async function getAiKillSwitch() {
   const setting = await prisma.systemSetting.upsert({
@@ -217,6 +219,146 @@ export async function updateWorkspaceFreeze(workspaceId: string, isFrozen: boole
     isFrozen: updated.isFrozen,
     archivedAt: updated.archivedAt ? updated.archivedAt.toISOString() : null,
     updatedAt: updated.updatedAt.toISOString(),
+  };
+}
+
+type RawFirewallMetrics = {
+  total_input_scans?: number;
+  total_output_scans?: number;
+  blocked_injections?: number;
+  redacted_secrets?: number;
+  canary_alerts?: number;
+};
+
+export async function getSecurityOverview(fetchImpl: typeof fetch = fetch) {
+  const firewallUrl = process.env.PROMPT_FIREWALL_URL?.trim();
+  const litellmConfigured = Boolean(process.env.LITELLM_BASE_URL?.trim());
+  const promptFirewallConfigured = Boolean(firewallUrl);
+
+  const [vault, activeGithubConnections, activeOAuthAccounts] = await Promise.all([
+    getVaultHealth(fetchImpl),
+    prisma.gitHubConnection.count({ where: { accessTokenEncrypted: { not: null } } }),
+    prisma.oAuthAccount.count({ where: { accessTokenEncrypted: { not: null } } }),
+  ]);
+
+  let firewallReachable = false;
+  let firewallMetrics: {
+    totalScans: number;
+    blockedInjections: number;
+    redactedSecrets: number;
+    canaryAlerts: number;
+  } | null = null;
+
+  if (firewallUrl) {
+    const normalizedUrl = firewallUrl.replace(/\/+$/, '');
+    try {
+      const response = await fetchImpl(`${normalizedUrl}/v1/metrics`, {
+        method: 'GET',
+        headers: buildFirewallHeaders(),
+        signal: AbortSignal.timeout(3_000),
+      });
+      if (response.ok) {
+        firewallReachable = true;
+        const raw = (await response.json()) as RawFirewallMetrics;
+        const totalInput = typeof raw.total_input_scans === 'number' ? raw.total_input_scans : 0;
+        const totalOutput = typeof raw.total_output_scans === 'number' ? raw.total_output_scans : 0;
+        firewallMetrics = {
+          totalScans: totalInput + totalOutput,
+          blockedInjections: typeof raw.blocked_injections === 'number' ? raw.blocked_injections : 0,
+          redactedSecrets: typeof raw.redacted_secrets === 'number' ? raw.redacted_secrets : 0,
+          canaryAlerts: typeof raw.canary_alerts === 'number' ? raw.canary_alerts : 0,
+        };
+      }
+    } catch {
+      firewallReachable = false;
+    }
+  }
+
+  return {
+    firewall: {
+      configured: promptFirewallConfigured,
+      reachable: firewallReachable,
+      metrics: firewallMetrics,
+    },
+    vault,
+    gateway: {
+      litellmConfigured,
+      promptFirewallConfigured,
+    },
+    tokens: {
+      activeGithubConnections,
+      activeOAuthAccounts,
+    },
+  };
+}
+
+export async function panicRevokeAllTokens(
+  actorUserId: string,
+  options: { revokeSessions?: boolean } = {},
+) {
+  const revokeSessions = options.revokeSessions ?? true;
+  const now = new Date();
+  const { githubCount, oauthCount, revokedSessions, affectedUserIds } = await prisma.$transaction(
+    async (tx) => {
+      const githubResult = await tx.gitHubConnection.updateMany({
+        where: {
+          OR: [
+            { accessTokenEncrypted: { not: null } },
+            { webhookSecret: { not: null } },
+            { webhookStatus: { not: 'REVOKED' } },
+          ],
+        },
+        data: {
+          accessTokenEncrypted: null,
+          webhookSecret: null,
+          webhookStatus: 'REVOKED',
+        },
+      });
+      const oauthResult = await tx.oAuthAccount.updateMany({
+        where: { accessTokenEncrypted: { not: null } },
+        data: { accessTokenEncrypted: null },
+      });
+      let sessionCount = 0;
+      let userIds: string[] = [];
+      if (revokeSessions) {
+        const activeTokens = await tx.refreshToken.findMany({
+          where: { revokedAt: null },
+          select: { userId: true },
+          distinct: ['userId'],
+        });
+        userIds = activeTokens.map((t) => t.userId);
+        const sessionResult = await tx.refreshToken.updateMany({
+          where: { revokedAt: null },
+          data: { revokedAt: now },
+        });
+        sessionCount = sessionResult.count;
+      }
+      return {
+        githubCount: githubResult.count,
+        oauthCount: oauthResult.count,
+        revokedSessions: sessionCount,
+        affectedUserIds: userIds,
+      };
+    },
+  );
+
+  if (revokeSessions && affectedUserIds.length > 0) {
+    await Promise.allSettled(affectedUserIds.map((uid) => disconnectRealtimeUser(uid)));
+  }
+
+  console.warn('[security] panic-revoke executed', {
+    actorUserId,
+    revokedGithubTokens: githubCount,
+    revokedOAuthTokens: oauthCount,
+    revokedSessions,
+    revokedAt: now.toISOString(),
+  });
+
+  return {
+    revokedGithubTokens: githubCount,
+    revokedOAuthTokens: oauthCount,
+    revokedSessions,
+    revokedAt: now.toISOString(),
   };
 }
 

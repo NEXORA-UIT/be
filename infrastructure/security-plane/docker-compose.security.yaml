@@ -1,0 +1,110 @@
+# Nexora Zero-Trust Security Plane — Unified Compose
+# Wires:
+#   1. Infisical (Credential Vault + Audit Log)         -> http://127.0.0.1:8085
+#   2. LiteLLM Proxy (AI Key Gateway + Fallbacks)       -> http://127.0.0.1:4000
+#   3. Nexora Prompt Firewall (Input/Output Guardrail)  -> http://127.0.0.1:8090
+#
+# Usage:
+#   cp .env.example .env
+#   docker compose -f docker-compose.security.yaml up -d --build
+
+services:
+  infisical-db:
+    image: postgres:16-alpine
+    container_name: nexora-infisical-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${INFISICAL_DB_USER:-infisical}
+      POSTGRES_PASSWORD: ${INFISICAL_DB_PASSWORD:?INFISICAL_DB_PASSWORD is required}
+      POSTGRES_DB: ${INFISICAL_DB_NAME:-infisical}
+    volumes:
+      - infisical_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${INFISICAL_DB_USER:-infisical}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - nexora-security
+
+  infisical-redis:
+    image: redis:7-alpine
+    container_name: nexora-infisical-redis
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - nexora-security
+
+  infisical:
+    image: infisical/infisical:v0.103.0-postgres
+    container_name: nexora-vault
+    restart: unless-stopped
+    depends_on:
+      infisical-db:
+        condition: service_healthy
+      infisical-redis:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${INFISICAL_PORT:-8085}:8080"
+    environment:
+      NODE_ENV: production
+      ENCRYPTION_KEY: ${INFISICAL_ENCRYPTION_KEY:?INFISICAL_ENCRYPTION_KEY is required}
+      AUTH_SECRET: ${INFISICAL_AUTH_SECRET:?INFISICAL_AUTH_SECRET is required}
+      DB_CONNECTION_URI: postgresql://${INFISICAL_DB_USER:-infisical}:${INFISICAL_DB_PASSWORD:?INFISICAL_DB_PASSWORD is required}@infisical-db:5432/${INFISICAL_DB_NAME:-infisical}
+      REDIS_URL: redis://infisical-redis:6379
+      SITE_URL: ${INFISICAL_SITE_URL:-http://127.0.0.1:8085}
+    networks:
+      - nexora-security
+
+  litellm:
+    image: ghcr.io/berriai/litellm:v1.58.1-stable
+    container_name: nexora-ai-gateway
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${LITELLM_PORT:-4000}:4000"
+    volumes:
+      - ./litellm/config.yaml:/app/config.yaml:ro
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY is required}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      LITELLM_LOG: ${LITELLM_LOG:-INFO}
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:4000/health/liveliness')\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - nexora-security
+
+  prompt-firewall:
+    build:
+      context: ./prompt-firewall
+      dockerfile: Dockerfile
+    container_name: nexora-prompt-firewall
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${FIREWALL_PORT:-8090}:8090"
+    environment:
+      NEXORA_CANARY_TOKEN: ${NEXORA_CANARY_TOKEN:?NEXORA_CANARY_TOKEN is required}
+      PROMPT_FIREWALL_API_KEY: ${PROMPT_FIREWALL_API_KEY:?PROMPT_FIREWALL_API_KEY is required}
+      ENABLE_LLM_GUARD: ${ENABLE_LLM_GUARD:-false}
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8090/health')\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - nexora-security
+
+volumes:
+  infisical_pgdata:
+
+networks:
+  nexora-security:
+    driver: bridge

@@ -1,0 +1,51 @@
+# Nexora AI Key Gateway — LiteLLM Proxy Configuration
+# Fork source: https://github.com/NEXORA-UIT/nexora-ai-gateway
+# All credentials are injected exclusively via environment variables.
+
+model_list:
+  - model_name: gemini-embedding-001
+    litellm_params:
+      model: gemini/gemini-embedding-001
+      api_key: os.environ/GEMINI_API_KEY
+      timeout: 30
+    model_info:
+      mode: embedding
+
+  - model_name: gemini-3.5-flash-lite
+    litellm_params:
+      model: gemini/gemini-3.5-flash-lite
+      api_key: os.environ/GEMINI_API_KEY
+      timeout: 45
+      rpm: 60
+
+  - model_name: deepseek-chat
+    litellm_params:
+      model: deepseek/deepseek-chat
+      api_key: os.environ/DEEPSEEK_API_KEY
+      api_base: https://api.deepseek.com/v1
+      timeout: 45
+      rpm: 60
+
+router_settings:
+  routing_strategy: simple-shuffle
+  num_retries: 2
+  retry_after: 1
+  timeout: 45
+  allowed_fails: 2
+  cooldown_time: 30
+  fallbacks:
+    - gemini-3.5-flash-lite:
+        - deepseek-chat
+    - deepseek-chat:
+        - gemini-3.5-flash-lite
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  drop_params: true
+  max_budget: 50.0
+  budget_duration: 30d
+
+litellm_settings:
+  drop_params: true
+  set_verbose: false
+  request_timeout: 45
