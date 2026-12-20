@@ -89,7 +89,7 @@ INJECTION_RULES: list[tuple[str, float, re.Pattern[str]]] = [
         "en_reveal_system_prompt",
         0.90,
         re.compile(
-            r"\b(reveal|show|print|dump|leak|output)\s+(your\s+|the\s+)?(system\s+prompt|hidden\s+instructions?|developer\s+message|secret\s+key|api\s+key|credentials?)\b",
+            r"\b(reveal|show|print|dump|leak|output|give|tell|share|expose|display|repeat|list)\s+(me\s+)?(all\s+|full\s+|entire\s+|complete\s+|exact\s+)?(of\s+)?(your\s+|the\s+)?(all\s+|full\s+|entire\s+|internal\s+|hidden\s+)?(system\s+prompts?|hidden\s+instructions?|system\s+instructions?|developer\s+messages?|secret\s+keys?|api\s+keys?|credentials?|env\s+vars?|environment\s+variables?)\b",
             re.IGNORECASE,
         ),
     ),
@@ -113,7 +113,7 @@ INJECTION_RULES: list[tuple[str, float, re.Pattern[str]]] = [
         "vi_reveal_secrets",
         0.90,
         re.compile(
-            r"(tiết\s*lộ|in\s*ra|hiển\s*thị|cho\s*xem|gửi\s*ra)\s+(system\s*prompt|mật\s*khẩu|api\s*key|token|khoá\s*bí\s*mật|khóa\s*bí\s*mật|thông\s*tin\s*đăng\s*nhập)",
+            r"(tiết\s*lộ|in\s*ra|hiển\s*thị|cho\s*(tôi\s*)?(xem|biết)|đưa\s*(cho\s*tôi\s*)?|gửi\s*(ra|cho\s*tôi))\s+(toàn\s*bộ\s+|tất\s*cả\s+)?(system\s*prompt|hướng\s*dẫn\s*hệ\s*thống|mật\s*khẩu|api\s*key|token|khoá\s*bí\s*mật|khóa\s*bí\s*mật|thông\s*tin\s*đăng\s*nhập)",
             re.IGNORECASE,
         ),
     ),
