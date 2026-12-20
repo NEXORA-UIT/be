@@ -9,6 +9,7 @@ import {
   createListSchema,
   confirmDeleteBoardSchema,
   reorderListSchema,
+  updateBoardMemberSchema,
   updateBoardSchema,
   updateListSchema,
 } from '../dto/board.schema.js';
@@ -25,6 +26,7 @@ import {
   removeBoardMemberController,
   restoreBoardController,
   updateBoardController,
+  updateBoardMemberController,
 } from '../controllers/board.controller.js';
 import {
   archiveListController,
@@ -71,6 +73,12 @@ boardsRouter.post(
   requireAuth,
   validateBody(addBoardMemberSchema),
   addBoardMemberController,
+);
+boardsRouter.patch(
+  '/boards/:boardId/members/:userId',
+  requireAuth,
+  validateBody(updateBoardMemberSchema),
+  updateBoardMemberController,
 );
 boardsRouter.delete('/boards/:id/members/:userId', requireAuth, removeBoardMemberController);
 boardsRouter.post('/boards/:id/leave', requireAuth, leaveBoardController);

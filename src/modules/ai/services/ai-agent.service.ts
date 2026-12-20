@@ -1,0 +1,324 @@
+import { AiActionType, AiMessageRole, AiProposalStatus, BoardRole, Prisma } from '@prisma/client';
+import type { Response } from 'express';
+import { prisma } from '../../../infrastructure/database/prisma.js';
+import { requireBoardAccess } from '../../../shared/authorization/access.service.js';
+import { accessErrors } from '../../../shared/authorization/access.errors.js';
+import { AppError } from '../../../shared/errors/app.error.js';
+import { redactSecrets } from '../../knowledge-base/utils/secret-redaction.util.js';
+import { assertAiEnabled } from '../../system-admin/middlewares/ai-kill-switch.middleware.js';
+
+const PROPOSAL_TTL_MS = 24 * 60 * 60 * 1000;
+const VALID_ACTION_TYPES = new Set<string>(Object.values(AiActionType));
+
+async function requireActiveBoardAiAccess(userId: string, boardId: string) {
+  await assertAiEnabled();
+  const access = await requireBoardAccess(userId, boardId);
+  if (access.workspaceArchivedAt || access.boardArchivedAt) throw accessErrors.archived();
+  if (access.isFrozen) throw accessErrors.frozen();
+  return access;
+}
+
+export async function listConversations(userId: string, boardId: string) {
+  await requireActiveBoardAiAccess(userId, boardId);
+  return prisma.aiConversation.findMany({
+    where: { boardId, userId, NOT: { title: '__KB_RAG_HISTORY__' } },
+    orderBy: { updatedAt: 'desc' },
+    take: 50,
+    select: {
+      id: true,
+      boardId: true,
+      userId: true,
+      title: true,
+      createdAt: true,
+      updatedAt: true,
+    },
+  });
+}
+
+export async function createConversation(userId: string, boardId: string, title?: string) {
+  await requireActiveBoardAiAccess(userId, boardId);
+  return prisma.aiConversation.create({
+    data: { boardId, userId, title: title?.trim() || 'New conversation' },
+  });
+}
+
+export async function getConversation(userId: string, boardId: string, conversationId: string) {
+  await requireActiveBoardAiAccess(userId, boardId);
+  const conversation = await prisma.aiConversation.findFirst({
+    where: { id: conversationId, boardId, userId },
+    include: {
+      messages: { orderBy: { createdAt: 'asc' } },
+      proposals: { orderBy: { createdAt: 'desc' } },
+    },
+  });
+  if (!conversation) throw accessErrors.notFound('AI Conversation');
+  return conversation;
+}
+
+export async function deleteConversation(userId: string, boardId: string, conversationId: string) {
+  await requireActiveBoardAiAccess(userId, boardId);
+  const deleted = await prisma.aiConversation.deleteMany({
+    where: { id: conversationId, boardId, userId },
+  });
+  if (deleted.count === 0) throw accessErrors.notFound('AI Conversation');
+  return { id: conversationId, deleted: true };
+}
+
+function writeSse(response: Response, event: string, data: unknown) {
+  if (response.writableEnded) return;
+  const serialized = typeof data === 'string' ? data : JSON.stringify(data);
+  response.write(`event: ${event}\ndata: ${redactSecrets(serialized)}\n\n`);
+}
+
+function parseSseFrames(buffer: string): {
+  frames: Array<{ event: string; data: string }>;
+  rest: string;
+} {
+  const frames: Array<{ event: string; data: string }> = [];
+  const normalized = buffer.replace(/\r\n/g, '\n');
+  const parts = normalized.split('\n\n');
+  const rest = parts.pop() ?? '';
+
+  for (const part of parts) {
+    if (!part.trim()) continue;
+    let event = 'message';
+    const dataLines: string[] = [];
+    for (const line of part.split('\n')) {
+      if (line.startsWith('event:')) event = line.slice(6).trim();
+      else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+    }
+    if (dataLines.length > 0) {
+      frames.push({ event, data: dataLines.join('\n') });
+    }
+  }
+  return { frames, rest };
+}
+
+type UpstreamProposal = {
+  actionType?: string;
+  action_type?: string;
+  summary?: string;
+  payload?: Record<string, unknown>;
+  payloadJson?: Record<string, unknown>;
+  targetSnapshots?: unknown;
+  targetSnapshotsJson?: unknown;
+};
+
+export async function streamAgentChat(
+  userId: string,
+  boardId: string,
+  input: {
+    question: string;
+    conversationId?: string;
+    topK?: number;
+    githubEnabled?: boolean | null;
+  },
+  response: Response,
+  fetchImpl: typeof fetch = fetch,
+) {
+  const access = await requireActiveBoardAiAccess(userId, boardId);
+  const canPropose = access.role === 'OWNER' || access.role === BoardRole.PM;
+
+  const board = await prisma.board.findUnique({
+    where: { id: boardId },
+    select: { workspace: { select: { domainCategory: true } } },
+  });
+
+  let conversationId = input.conversationId;
+  if (conversationId) {
+    const exists = await prisma.aiConversation.findFirst({
+      where: { id: conversationId, boardId, userId },
+      select: { id: true },
+    });
+    if (!exists) throw accessErrors.notFound('AI Conversation');
+  } else {
+    const created = await prisma.aiConversation.create({
+      data: { boardId, userId, title: input.question.slice(0, 80) },
+      select: { id: true },
+    });
+    conversationId = created.id;
+  }
+
+  const recentMessages = await prisma.aiMessage.findMany({
+    where: { conversationId },
+    orderBy: { createdAt: 'desc' },
+    take: 20,
+    select: { role: true, content: true },
+  });
+  const history = recentMessages
+    .reverse()
+    .filter((m) => m.role === AiMessageRole.USER || m.role === AiMessageRole.ASSISTANT)
+    .map((m) => ({
+      role: m.role === AiMessageRole.USER ? 'user' : 'assistant',
+      content: m.content.slice(0, 4000),
+    }));
+
+  const baseUrl = (process.env.AI_SERVICE_URL?.trim() || 'http://localhost:8000').replace(
+    /\/+$/,
+    '',
+  );
+  const apiKey = process.env.AI_SERVICE_API_KEY?.trim() || '';
+  if (!apiKey) {
+    throw new AppError(503, 'AI_SERVICE_UNAVAILABLE', 'AI service API key is not configured');
+  }
+
+  const abortController = new AbortController();
+  response.on('close', () => {
+    if (!response.writableEnded) abortController.abort();
+  });
+
+  const timeoutSignal = AbortSignal.timeout(90_000);
+  const signal =
+    typeof AbortSignal.any === 'function'
+      ? AbortSignal.any([abortController.signal, timeoutSignal])
+      : abortController.signal;
+
+  let upstream: globalThis.Response;
+  try {
+    upstream = await fetchImpl(`${baseUrl}/v1/agent/chat/stream`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+      },
+      body: JSON.stringify({
+        question: input.question,
+        board_id: boardId,
+        top_k: input.topK ?? 5,
+        github_enabled: input.githubEnabled ?? null,
+        history,
+        user_role: access.role,
+        domain_category: board?.workspace.domainCategory ?? null,
+      }),
+      signal,
+    });
+  } catch {
+    throw new AppError(502, 'AI_SERVICE_UNREACHABLE', 'Unable to reach AI agent service');
+  }
+
+  if (!upstream.ok || !upstream.body) {
+    const status = upstream.status >= 400 && upstream.status < 500 ? upstream.status : 502;
+    throw new AppError(status, 'AI_AGENT_ERROR', `AI agent returned HTTP ${upstream.status}`);
+  }
+
+  response.status(200);
+  response.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  response.setHeader('Cache-Control', 'no-cache, no-transform');
+  response.setHeader('Connection', 'keep-alive');
+  response.setHeader('X-Accel-Buffering', 'no');
+  response.flushHeaders();
+
+  const reader = upstream.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let donePayload: Record<string, unknown> | null = null;
+  let hadError = false;
+  let accumulatedDelta = '';
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const { frames, rest } = parseSseFrames(buffer);
+      buffer = rest;
+
+      for (const frame of frames) {
+        const safeData = redactSecrets(frame.data);
+        writeSse(response, frame.event, safeData);
+
+        if (frame.event === 'delta') {
+          try {
+            const parsed = JSON.parse(safeData) as { text?: string };
+            if (typeof parsed.text === 'string') accumulatedDelta += parsed.text;
+          } catch {
+            // ignore non-JSON delta
+          }
+        } else if (frame.event === 'done') {
+          try {
+            donePayload = JSON.parse(safeData) as Record<string, unknown>;
+          } catch {
+            donePayload = { answer: accumulatedDelta };
+          }
+        } else if (frame.event === 'error') {
+          hadError = true;
+        }
+      }
+    }
+
+    if (donePayload && !hadError && !abortController.signal.aborted) {
+      const answerText = redactSecrets(
+        typeof donePayload.answer === 'string' ? donePayload.answer : accumulatedDelta,
+      );
+      const citations = Array.isArray(donePayload.citations)
+        ? (donePayload.citations as Prisma.InputJsonValue)
+        : Prisma.JsonNull;
+      const toolCalls = Array.isArray(donePayload.tool_calls)
+        ? (donePayload.tool_calls as Prisma.InputJsonValue)
+        : Prisma.JsonNull;
+      const rawProposals =
+        canPropose && Array.isArray(donePayload.proposals)
+          ? (donePayload.proposals as UpstreamProposal[])
+          : [];
+
+      const { assistantMessageId, proposalIds } = await prisma.$transaction(async (tx) => {
+        await tx.aiMessage.create({
+          data: {
+            conversationId: conversationId!,
+            role: AiMessageRole.USER,
+            content: input.question,
+          },
+        });
+        const assistantMsg = await tx.aiMessage.create({
+          data: {
+            conversationId: conversationId!,
+            role: AiMessageRole.ASSISTANT,
+            content: answerText,
+            citations,
+            toolCalls,
+          },
+        });
+        const createdProposalIds: string[] = [];
+        for (const p of rawProposals) {
+          const typeCandidate = p.actionType ?? p.action_type ?? '';
+          if (!VALID_ACTION_TYPES.has(typeCandidate)) continue;
+          const payload = p.payloadJson ?? p.payload ?? {};
+          const snapshots = p.targetSnapshotsJson ?? p.targetSnapshots ?? null;
+          const created = await tx.aiProposal.create({
+            data: {
+              boardId,
+              conversationId: conversationId!,
+              requestedBy: userId,
+              actionType: typeCandidate as AiActionType,
+              status: AiProposalStatus.PENDING,
+              summary: redactSecrets(p.summary ?? `AI proposed ${typeCandidate}`).slice(0, 500),
+              payloadJson: payload as Prisma.InputJsonValue,
+              ...(snapshots ? { targetSnapshotsJson: snapshots as Prisma.InputJsonValue } : {}),
+              expiresAt: new Date(Date.now() + PROPOSAL_TTL_MS),
+            },
+            select: { id: true },
+          });
+          createdProposalIds.push(created.id);
+        }
+        return { assistantMessageId: assistantMsg.id, proposalIds: createdProposalIds };
+      });
+
+      writeSse(response, 'persisted', {
+        conversationId,
+        messageId: assistantMessageId,
+        proposalIds,
+      });
+    }
+  } catch (error) {
+    if (!abortController.signal.aborted) {
+      writeSse(response, 'error', {
+        code: 'AI_STREAM_INTERRUPTED',
+        detail: redactSecrets(error instanceof Error ? error.message : 'Stream interrupted'),
+      });
+    }
+  } finally {
+    reader.releaseLock();
+    if (!response.writableEnded) response.end();
+  }
+}

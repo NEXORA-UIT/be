@@ -30,10 +30,21 @@ export const updateProfileSchema = z
       .union([z.url({ protocol: /^https?$/ }), localAvatarPath])
       .nullable()
       .optional(),
+    headline: z.string().trim().max(160).nullable().optional(),
+    skills: z.array(z.string().trim().min(1).max(60)).max(30).optional(),
+    bio: z.string().trim().max(1000).nullable().optional(),
   })
-  .refine((profile) => profile.fullName !== undefined || profile.avatarUrl !== undefined, {
-    message: 'Cần cung cấp ít nhất một trường hồ sơ để cập nhật',
-  });
+  .refine(
+    (profile) =>
+      profile.fullName !== undefined ||
+      profile.avatarUrl !== undefined ||
+      profile.headline !== undefined ||
+      profile.skills !== undefined ||
+      profile.bio !== undefined,
+    {
+      message: 'Cần cung cấp ít nhất một trường hồ sơ để cập nhật',
+    },
+  );
 
 export type RegisterDto = z.infer<typeof registerSchema>;
 export type LoginDto = z.infer<typeof loginSchema>;

@@ -7,6 +7,8 @@ import { realtimeMutationMiddleware } from './infrastructure/realtime/realtime-m
 export const app = express();
 // GitHub webhook HMAC needs the exact raw bytes: mount raw parser BEFORE express.json().
 app.use('/api/v1/github/webhooks', express.raw({ type: 'application/json', limit: '2mb' }));
+// AI chat supports larger multi-turn payloads (256kb).
+app.use('/api/v1/boards/:boardId/ai/chat', express.json({ limit: '256kb' }));
 const parseJson = express.json({ limit: '32kb' });
 app.use(parseJson);
 

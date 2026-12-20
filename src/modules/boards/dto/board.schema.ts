@@ -26,6 +26,22 @@ export const confirmDeleteBoardSchema = z.strictObject({
   confirmationName: z.string().min(1).max(120),
 });
 export const addBoardMemberSchema = z.strictObject({ userId: resourceIdSchema });
+export const updateBoardMemberSchema = z
+  .strictObject({
+    specialty: z.string().trim().max(120).nullable().optional(),
+    skills: z.array(z.string().trim().min(1).max(60)).max(30).optional(),
+    maxActiveCards: z.number().int().min(1).max(100).optional(),
+    githubUsername: z.string().trim().max(80).nullable().optional(),
+  })
+  .refine(
+    (input) =>
+      input.specialty !== undefined ||
+      input.skills !== undefined ||
+      input.maxActiveCards !== undefined ||
+      input.githubUsername !== undefined,
+    'Phải có ít nhất một trường cần cập nhật',
+  );
+export type UpdateBoardMemberDto = z.infer<typeof updateBoardMemberSchema>;
 export const createListSchema = z.strictObject({
   name: z.string().trim().min(1).max(120),
   statusGroup: z.enum(['TODO', 'IN_PROGRESS', 'DONE']),
