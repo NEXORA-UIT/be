@@ -1,0 +1,723 @@
+import {
+  AiActionType,
+  AiProposalStatus,
+  CardPriority,
+  ListStatusGroup,
+  Prisma,
+} from '@prisma/client';
+import { z } from 'zod';
+import { prisma } from '../../../infrastructure/database/prisma.js';
+import { emitAiProposalUpdated, emitBoardChange } from '../../../infrastructure/realtime/events.js';
+import {
+  requireBoardAccess,
+  requireBoardWriteAccess,
+} from '../../../shared/authorization/access.service.js';
+import { accessErrors } from '../../../shared/authorization/access.errors.js';
+import { AppError } from '../../../shared/errors/app.error.js';
+import { assertAiEnabled } from '../../system-admin/middlewares/ai-kill-switch.middleware.js';
+
+const uuid = z.string().uuid();
+const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function parseFlexibleDate(value: string): Date | null {
+  const trimmed = value.trim();
+  if (DATE_ONLY_RE.test(trimmed)) {
+    const d = new Date(`${trimmed}T00:00:00.000Z`);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  const d = new Date(trimmed);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+const isoDateOpt = z
+  .string()
+  .trim()
+  .refine((val) => parseFlexibleDate(val) !== null, {
+    message: 'Must be a valid ISO-8601 date (YYYY-MM-DD) or datetime string',
+  })
+  .nullable()
+  .optional();
+
+const prioritySchema = z.nativeEnum(CardPriority).optional();
+
+const createCardPayloadSchema = z.object({
+  listId: uuid.nullable().optional(),
+  title: z.string().trim().min(1).max(200),
+  description: z.string().max(10_000).nullable().optional(),
+  priority: prioritySchema,
+  startDate: isoDateOpt,
+  dueDate: isoDateOpt,
+  suggestedAssigneeIds: z.array(uuid).max(20).optional(),
+  assigneeIds: z.array(uuid).max(20).optional(),
+});
+
+const createCardsBatchPayloadSchema = z
+  .object({
+    items: z.array(createCardPayloadSchema).min(1).max(25).optional(),
+    cards: z.array(createCardPayloadSchema).min(1).max(25).optional(),
+  })
+  .refine((val) => Boolean(val.items?.length || val.cards?.length), {
+    message: 'Either items or cards must be a non-empty array',
+  });
+
+const breakdownTaskItemSchema = z.object({
+  clientKey: z.string().trim().max(100).optional(),
+  title: z.string().trim().min(1).max(300),
+  position: z.number().finite().optional(),
+});
+
+const breakdownCardTasksPayloadSchema = z
+  .object({
+    cardId: uuid,
+    items: z.array(breakdownTaskItemSchema).min(1).max(30).optional(),
+    tasks: z.array(z.string().trim().min(1).max(300)).min(1).max(30).optional(),
+  })
+  .refine((val) => Boolean(val.items?.length || val.tasks?.length), {
+    message: 'Either items or tasks must be a non-empty array',
+  });
+
+const rescheduleCardPayloadSchema = z.object({
+  cardId: uuid,
+  startDate: isoDateOpt,
+  dueDate: isoDateOpt,
+});
+
+const reassignCardPayloadSchema = z
+  .object({
+    cardId: uuid,
+    suggestedAssigneeIds: z.array(uuid).max(20).optional(),
+    assigneeIds: z.array(uuid).max(20).optional(),
+  })
+  .refine((val) => val.suggestedAssigneeIds !== undefined || val.assigneeIds !== undefined, {
+    message: 'Either suggestedAssigneeIds or assigneeIds is required',
+  });
+
+const moveCardPayloadSchema = z.object({
+  cardId: uuid,
+  targetListId: uuid,
+  position: z.number().finite().optional(),
+});
+
+const linkDependenciesPayloadSchema = z
+  .object({
+    cardId: uuid.optional(),
+    dependsOnCardIds: z.array(uuid).min(1).max(30).optional(),
+    links: z
+      .array(
+        z.object({
+          cardId: uuid,
+          dependsOnCardId: uuid,
+        }),
+      )
+      .min(1)
+      .max(30)
+      .optional(),
+  })
+  .refine((val) => Boolean((val.cardId && val.dependsOnCardIds?.length) || val.links?.length), {
+    message: 'Either { cardId, dependsOnCardIds } or { links } is required',
+  });
+
+export const decideProposalSchema = z.object({
+  decision: z.enum(['APPROVE', 'REJECT']),
+  editedPayload: z.record(z.string(), z.unknown()).optional(),
+  idempotencyKey: z.string().trim().min(1).max(128).optional(),
+});
+
+export type DecideProposalInput = z.infer<typeof decideProposalSchema>;
+
+function parseActionPayload(actionType: AiActionType, raw: unknown) {
+  const schemas: Record<AiActionType, z.ZodTypeAny> = {
+    [AiActionType.CREATE_CARD]: createCardPayloadSchema,
+    [AiActionType.CREATE_CARDS_BATCH]: createCardsBatchPayloadSchema,
+    [AiActionType.BREAKDOWN_CARD_TASKS]: breakdownCardTasksPayloadSchema,
+    [AiActionType.RESCHEDULE_CARD]: rescheduleCardPayloadSchema,
+    [AiActionType.REASSIGN_CARD]: reassignCardPayloadSchema,
+    [AiActionType.MOVE_CARD]: moveCardPayloadSchema,
+    [AiActionType.LINK_DEPENDENCIES]: linkDependenciesPayloadSchema,
+  };
+  const result = schemas[actionType].safeParse(raw);
+  if (!result.success) {
+    throw new AppError(
+      400,
+      'VALIDATION_ERROR',
+      `Invalid payload for ${actionType}: ${result.error.issues[0]?.message ?? 'validation failed'}`,
+      result.error.issues,
+    );
+  }
+  return result.data;
+}
+
+function parseTargetSnapshots(
+  raw: Prisma.JsonValue | null,
+): Array<{ cardId: string; updatedAt: string }> {
+  if (!raw) return [];
+  if (Array.isArray(raw)) {
+    return raw
+      .filter(
+        (item): item is { cardId: string; updatedAt: string } =>
+          Boolean(item) &&
+          typeof item === 'object' &&
+          typeof (item as Record<string, unknown>).cardId === 'string' &&
+          typeof (item as Record<string, unknown>).updatedAt === 'string',
+      )
+      .map((item) => ({ cardId: item.cardId, updatedAt: item.updatedAt }));
+  }
+  if (typeof raw === 'object') {
+    return Object.entries(raw as Record<string, unknown>)
+      .filter(([, value]) => typeof value === 'string')
+      .map(([cardId, updatedAt]) => ({ cardId, updatedAt: updatedAt as string }));
+  }
+  return [];
+}
+
+function monotonicUpdatedAt(previousUpdatedAt: Date): Date {
+  return new Date(Math.max(Date.now(), previousUpdatedAt.getTime() + 1));
+}
+
+async function assertBoardMembers(
+  tx: Prisma.TransactionClient,
+  boardId: string,
+  assigneeIds: string[],
+): Promise<string[]> {
+  const uniqueIds = [...new Set(assigneeIds)];
+  if (!uniqueIds.length) return [];
+
+  const board = await tx.board.findUnique({
+    where: { id: boardId },
+    select: {
+      workspaceId: true,
+      memberships: {
+        where: { userId: { in: uniqueIds } },
+        select: { userId: true },
+      },
+    },
+  });
+  const allowed = new Set(board?.memberships.map((m) => m.userId) ?? []);
+
+  if (board && allowed.size < uniqueIds.length) {
+    const missing = uniqueIds.filter((uid) => !allowed.has(uid));
+    const wsOwners = await tx.workspaceMembership.findMany({
+      where: {
+        workspaceId: board.workspaceId,
+        userId: { in: missing },
+        role: 'OWNER',
+        endedAt: null,
+      },
+      select: { userId: true },
+    });
+    for (const owner of wsOwners) allowed.add(owner.userId);
+  }
+
+  const invalid = uniqueIds.filter((uid) => !allowed.has(uid));
+  if (invalid.length > 0) {
+    throw new AppError(
+      400,
+      'VALIDATION_ERROR',
+      `Assignees must be members of this board: ${invalid.join(', ')}`,
+    );
+  }
+  return uniqueIds;
+}
+
+async function resolveTargetListId(
+  tx: Prisma.TransactionClient,
+  boardId: string,
+  requestedListId?: string | null,
+): Promise<string> {
+  if (requestedListId) {
+    const list = await tx.list.findFirst({
+      where: { id: requestedListId, boardId, archivedAt: null },
+      select: { id: true },
+    });
+    if (!list) throw new AppError(404, 'NOT_FOUND', 'Target list not found in board');
+    return list.id;
+  }
+
+  const todoList = await tx.list.findFirst({
+    where: { boardId, archivedAt: null, statusGroup: ListStatusGroup.TODO },
+    orderBy: { position: 'asc' },
+    select: { id: true },
+  });
+  if (todoList) return todoList.id;
+
+  const fallbackList = await tx.list.findFirst({
+    where: { boardId, archivedAt: null },
+    orderBy: { position: 'asc' },
+    select: { id: true },
+  });
+  if (!fallbackList) throw new AppError(404, 'NOT_FOUND', 'No active list found in board');
+  return fallbackList.id;
+}
+
+async function createCardRow(
+  tx: Prisma.TransactionClient,
+  boardId: string,
+  input: z.infer<typeof createCardPayloadSchema>,
+) {
+  const listId = await resolveTargetListId(tx, boardId, input.listId);
+  const rawAssignees = input.suggestedAssigneeIds ?? input.assigneeIds ?? [];
+  const validAssignees = await assertBoardMembers(tx, boardId, rawAssignees);
+
+  const board = await tx.board.update({
+    where: { id: boardId },
+    data: { cardCounter: { increment: 1 } },
+    select: { cardCounter: true },
+  });
+  const last = await tx.card.aggregate({
+    where: { listId, deletedAt: null },
+    _max: { position: true },
+  });
+  const cardKey = `CARD-${String(board.cardCounter).padStart(3, '0')}`;
+  const card = await tx.card.create({
+    data: {
+      boardId,
+      listId,
+      cardKey,
+      title: input.title,
+      description: input.description ?? null,
+      priority: input.priority ?? CardPriority.MEDIUM,
+      startDate: input.startDate ? parseFlexibleDate(input.startDate) : null,
+      dueDate: input.dueDate ? parseFlexibleDate(input.dueDate) : null,
+      position: (last._max.position ?? 0) + 1024,
+    },
+  });
+  if (validAssignees.length) {
+    await tx.cardAssignment.createMany({
+      data: validAssignees.map((uid) => ({ cardId: card.id, userId: uid })),
+      skipDuplicates: true,
+    });
+  }
+  return { id: card.id, cardKey: card.cardKey, title: card.title, listId };
+}
+
+async function verifyMultiCardOcc(
+  tx: Prisma.TransactionClient,
+  boardId: string,
+  snapshots: Array<{ cardId: string; updatedAt: string }>,
+) {
+  if (!snapshots.length) return;
+  const cards = await tx.card.findMany({
+    where: { id: { in: snapshots.map((s) => s.cardId) }, boardId, deletedAt: null },
+    select: { id: true, updatedAt: true },
+  });
+  const byId = new Map(cards.map((c) => [c.id, c.updatedAt.toISOString()]));
+  for (const snap of snapshots) {
+    const current = byId.get(snap.cardId);
+    if (!current || current !== snap.updatedAt) {
+      throw new AppError(
+        409,
+        'OCC_CONFLICT',
+        `Card ${snap.cardId} has changed since this proposal was generated`,
+      );
+    }
+  }
+}
+
+export async function listBoardProposals(
+  userId: string,
+  boardId: string,
+  status?: AiProposalStatus,
+) {
+  await requireBoardAccess(userId, boardId);
+  return prisma.aiProposal.findMany({
+    where: { boardId, ...(status ? { status } : {}) },
+    orderBy: { createdAt: 'desc' },
+    take: 50,
+  });
+}
+
+export async function decideProposal(
+  userId: string,
+  boardId: string,
+  proposalId: string,
+  input: DecideProposalInput,
+) {
+  await assertAiEnabled();
+  await requireBoardWriteAccess(userId, boardId);
+
+  const existing = await prisma.aiProposal.findFirst({
+    where: { id: proposalId, boardId },
+  });
+  if (!existing) throw accessErrors.notFound('AI Proposal');
+
+  // Fast-path idempotency replay
+  if (input.idempotencyKey && existing.idempotencyKey === input.idempotencyKey) {
+    return {
+      proposal: existing,
+      result: existing.decisionResultJson,
+      idempotentReplay: true,
+    };
+  }
+
+  const now = new Date();
+  if (existing.status === AiProposalStatus.PENDING && existing.expiresAt <= now) {
+    const expClaim = await prisma.aiProposal.updateMany({
+      where: {
+        id: existing.id,
+        boardId,
+        status: AiProposalStatus.PENDING,
+        expiresAt: { lte: now },
+      },
+      data: { status: AiProposalStatus.EXPIRED },
+    });
+    if (expClaim.count > 0) {
+      emitAiProposalUpdated(existing.requestedBy, {
+        boardId,
+        proposalId: existing.id,
+        status: AiProposalStatus.EXPIRED,
+      });
+    }
+    throw new AppError(410, 'PROPOSAL_EXPIRED', 'This AI proposal has expired (24h TTL exceeded)');
+  }
+
+  if (existing.status !== AiProposalStatus.PENDING) {
+    throw new AppError(409, 'PROPOSAL_ALREADY_DECIDED', `Proposal is already ${existing.status}`);
+  }
+
+  if (input.decision === 'REJECT') {
+    const decisionResult = { rejected: true };
+    const txOut = await prisma.$transaction(async (tx) => {
+      const claim = await tx.aiProposal.updateMany({
+        where: {
+          id: existing.id,
+          boardId,
+          status: AiProposalStatus.PENDING,
+          expiresAt: { gt: now },
+        },
+        data: {
+          status: AiProposalStatus.REJECTED,
+          decidedBy: userId,
+          decidedAt: now,
+          ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+          decisionResultJson: decisionResult,
+        },
+      });
+      if (claim.count === 0) {
+        const latest = await tx.aiProposal.findFirst({ where: { id: existing.id, boardId } });
+        if (latest && input.idempotencyKey && latest.idempotencyKey === input.idempotencyKey) {
+          return { proposal: latest, result: latest.decisionResultJson, idempotentReplay: true };
+        }
+        if (latest && (latest.status === AiProposalStatus.EXPIRED || latest.expiresAt <= now)) {
+          throw new AppError(
+            410,
+            'PROPOSAL_EXPIRED',
+            'This AI proposal has expired (24h TTL exceeded)',
+          );
+        }
+        throw new AppError(
+          409,
+          'PROPOSAL_ALREADY_DECIDED',
+          `Proposal is already ${latest?.status ?? 'DECIDED'}`,
+        );
+      }
+
+      const saved = await tx.aiProposal.findUniqueOrThrow({ where: { id: existing.id } });
+      await tx.activityLog.create({
+        data: {
+          boardId,
+          actorId: userId,
+          action: 'AI_PROPOSAL_REJECTED',
+          details: { proposalId: existing.id, actionType: existing.actionType },
+        },
+      });
+      return { proposal: saved, result: decisionResult, idempotentReplay: false };
+    });
+
+    if (!txOut.idempotentReplay) {
+      emitAiProposalUpdated(existing.requestedBy, {
+        boardId,
+        proposalId: existing.id,
+        status: AiProposalStatus.REJECTED,
+      });
+    }
+    return txOut;
+  }
+
+  // APPROVE: validate editedPayload or payloadJson before entering transaction
+  const rawPayload = input.editedPayload ?? existing.payloadJson;
+  const validated = parseActionPayload(existing.actionType, rawPayload);
+  const snapshots = parseTargetSnapshots(existing.targetSnapshotsJson);
+
+  const txOut = await prisma.$transaction(async (tx) => {
+    // Atomic claim inside transaction prevents concurrent double-approve races
+    const claim = await tx.aiProposal.updateMany({
+      where: {
+        id: existing.id,
+        boardId,
+        status: AiProposalStatus.PENDING,
+        expiresAt: { gt: now },
+      },
+      data: {
+        status: AiProposalStatus.APPROVED,
+        decidedBy: userId,
+        decidedAt: now,
+        ...(input.editedPayload
+          ? { editedPayload: input.editedPayload as Prisma.InputJsonValue }
+          : {}),
+        ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+      },
+    });
+
+    if (claim.count === 0) {
+      const latest = await tx.aiProposal.findFirst({ where: { id: existing.id, boardId } });
+      if (latest && input.idempotencyKey && latest.idempotencyKey === input.idempotencyKey) {
+        return { proposal: latest, result: latest.decisionResultJson, idempotentReplay: true };
+      }
+      if (latest && (latest.status === AiProposalStatus.EXPIRED || latest.expiresAt <= now)) {
+        throw new AppError(
+          410,
+          'PROPOSAL_EXPIRED',
+          'This AI proposal has expired (24h TTL exceeded)',
+        );
+      }
+      throw new AppError(
+        409,
+        'PROPOSAL_ALREADY_DECIDED',
+        `Proposal is already ${latest?.status ?? 'DECIDED'}`,
+      );
+    }
+
+    await verifyMultiCardOcc(tx, boardId, snapshots);
+
+    let executionResult: Record<string, unknown> = {};
+    let logCardId: string | null = null;
+
+    switch (existing.actionType) {
+      case AiActionType.CREATE_CARD: {
+        const created = await createCardRow(
+          tx,
+          boardId,
+          validated as z.infer<typeof createCardPayloadSchema>,
+        );
+        logCardId = created.id;
+        executionResult = { card: created };
+        break;
+      }
+      case AiActionType.CREATE_CARDS_BATCH: {
+        const batch = validated as z.infer<typeof createCardsBatchPayloadSchema>;
+        const rows = batch.items ?? batch.cards ?? [];
+        const created = [];
+        for (const item of rows) {
+          created.push(await createCardRow(tx, boardId, item));
+        }
+        executionResult = { cards: created };
+        break;
+      }
+      case AiActionType.BREAKDOWN_CARD_TASKS: {
+        const data = validated as z.infer<typeof breakdownCardTasksPayloadSchema>;
+        const card = await tx.card.findFirst({
+          where: { id: data.cardId, boardId, deletedAt: null },
+          select: { id: true, updatedAt: true },
+        });
+        if (!card) throw accessErrors.notFound('Card');
+        const last = await tx.task.aggregate({
+          where: { cardId: card.id },
+          _max: { position: true },
+        });
+        let pos = last._max.position ?? 0;
+        const normalizedItems = data.items
+          ? [...data.items].sort((a, b) => (a.position ?? 0) - (b.position ?? 0))
+          : (data.tasks ?? []).map((title) => ({ title }));
+
+        const createdTasks = [];
+        for (const item of normalizedItems) {
+          pos += 1024;
+          const task = await tx.task.create({
+            data: { cardId: card.id, title: item.title, position: pos },
+          });
+          createdTasks.push({ id: task.id, title: task.title });
+        }
+        await tx.card.update({
+          where: { id: card.id },
+          data: { updatedAt: monotonicUpdatedAt(card.updatedAt) },
+        });
+        logCardId = card.id;
+        executionResult = { cardId: card.id, tasks: createdTasks };
+        break;
+      }
+      case AiActionType.RESCHEDULE_CARD: {
+        const data = validated as z.infer<typeof rescheduleCardPayloadSchema>;
+        const card = await tx.card.findFirst({
+          where: { id: data.cardId, boardId, deletedAt: null },
+          select: { id: true, updatedAt: true },
+        });
+        if (!card) throw accessErrors.notFound('Card');
+        const updatedCard = await tx.card.update({
+          where: { id: card.id },
+          data: {
+            ...(data.startDate !== undefined
+              ? { startDate: data.startDate ? parseFlexibleDate(data.startDate) : null }
+              : {}),
+            ...(data.dueDate !== undefined
+              ? { dueDate: data.dueDate ? parseFlexibleDate(data.dueDate) : null }
+              : {}),
+            updatedAt: monotonicUpdatedAt(card.updatedAt),
+          },
+          select: { id: true, startDate: true, dueDate: true, updatedAt: true },
+        });
+        logCardId = card.id;
+        executionResult = { card: updatedCard };
+        break;
+      }
+      case AiActionType.REASSIGN_CARD: {
+        const data = validated as z.infer<typeof reassignCardPayloadSchema>;
+        const card = await tx.card.findFirst({
+          where: { id: data.cardId, boardId, deletedAt: null },
+          select: { id: true, updatedAt: true },
+        });
+        if (!card) throw accessErrors.notFound('Card');
+        const rawAssignees = data.suggestedAssigneeIds ?? data.assigneeIds ?? [];
+        const validAssignees = await assertBoardMembers(tx, boardId, rawAssignees);
+
+        await tx.cardAssignment.deleteMany({ where: { cardId: card.id } });
+        if (validAssignees.length > 0) {
+          await tx.cardAssignment.createMany({
+            data: validAssignees.map((uid) => ({ cardId: card.id, userId: uid })),
+            skipDuplicates: true,
+          });
+        }
+        await tx.card.update({
+          where: { id: card.id },
+          data: { updatedAt: monotonicUpdatedAt(card.updatedAt) },
+        });
+        logCardId = card.id;
+        executionResult = { cardId: card.id, assigneeIds: validAssignees };
+        break;
+      }
+      case AiActionType.MOVE_CARD: {
+        const data = validated as z.infer<typeof moveCardPayloadSchema>;
+        const [card, targetList] = await Promise.all([
+          tx.card.findFirst({
+            where: { id: data.cardId, boardId, deletedAt: null },
+            select: { id: true, listId: true, updatedAt: true },
+          }),
+          tx.list.findFirst({
+            where: { id: data.targetListId, boardId, archivedAt: null },
+            select: { id: true, statusGroup: true },
+          }),
+        ]);
+        if (!card) throw accessErrors.notFound('Card');
+        if (!targetList) throw accessErrors.notFound('List');
+
+        if (targetList.statusGroup === ListStatusGroup.DONE) {
+          const unmet = await tx.cardDependency.count({
+            where: {
+              cardId: card.id,
+              dependsOnCard: {
+                deletedAt: null,
+                list: { statusGroup: { not: ListStatusGroup.DONE } },
+              },
+            },
+          });
+          if (unmet > 0) {
+            throw new AppError(
+              409,
+              'DEPENDENCIES_UNSATISFIED',
+              'Cannot move card to DONE while upstream dependencies are incomplete',
+            );
+          }
+        }
+
+        const existingTargetCards = await tx.card.findMany({
+          where: { listId: targetList.id, deletedAt: null, archivedAt: null, id: { not: card.id } },
+          orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
+          select: { id: true },
+        });
+        const orderedIds = existingTargetCards.map((c) => c.id);
+        const targetIndex =
+          data.position !== undefined
+            ? Math.max(0, Math.min(Math.trunc(data.position), orderedIds.length))
+            : orderedIds.length;
+        orderedIds.splice(targetIndex, 0, card.id);
+
+        const nextUpdatedAt = monotonicUpdatedAt(card.updatedAt);
+        let movedPosition = (targetIndex + 1) * 1024;
+        for (let idx = 0; idx < orderedIds.length; idx++) {
+          const cid = orderedIds[idx];
+          const normalizedPos = (idx + 1) * 1024;
+          if (cid === card.id) {
+            movedPosition = normalizedPos;
+            await tx.card.update({
+              where: { id: cid },
+              data: { listId: targetList.id, position: normalizedPos, updatedAt: nextUpdatedAt },
+            });
+          } else {
+            await tx.card.update({
+              where: { id: cid },
+              data: { position: normalizedPos },
+            });
+          }
+        }
+
+        logCardId = card.id;
+        executionResult = {
+          card: { id: card.id, listId: targetList.id, position: movedPosition },
+        };
+        break;
+      }
+      case AiActionType.LINK_DEPENDENCIES: {
+        const data = validated as z.infer<typeof linkDependenciesPayloadSchema>;
+        const links =
+          data.cardId && data.dependsOnCardIds?.length
+            ? data.dependsOnCardIds.map((dependsOnCardId) => ({
+                cardId: data.cardId!,
+                dependsOnCardId,
+              }))
+            : (data.links ?? []);
+
+        for (const link of links) {
+          if (link.cardId === link.dependsOnCardId) {
+            throw new AppError(400, 'VALIDATION_ERROR', 'A card cannot depend on itself');
+          }
+        }
+        const ids = [...new Set(links.flatMap((l) => [l.cardId, l.dependsOnCardId]))];
+        const count = await tx.card.count({
+          where: { id: { in: ids }, boardId, deletedAt: null },
+        });
+        if (count !== ids.length) {
+          throw accessErrors.notFound('Card');
+        }
+        await tx.cardDependency.createMany({
+          data: links.map((l) => ({ cardId: l.cardId, dependsOnCardId: l.dependsOnCardId })),
+          skipDuplicates: true,
+        });
+        executionResult = { linkedCount: links.length };
+        break;
+      }
+    }
+
+    const savedProposal = await tx.aiProposal.update({
+      where: { id: existing.id },
+      data: {
+        decisionResultJson: executionResult as Prisma.InputJsonValue,
+      },
+    });
+
+    await tx.activityLog.create({
+      data: {
+        boardId,
+        cardId: logCardId,
+        actorId: userId,
+        action: 'AI_PROPOSAL_APPROVED',
+        details: {
+          proposalId: existing.id,
+          actionType: existing.actionType,
+          summary: existing.summary,
+        },
+      },
+    });
+
+    return { proposal: savedProposal, result: executionResult, idempotentReplay: false };
+  });
+
+  if (!txOut.idempotentReplay) {
+    emitAiProposalUpdated(existing.requestedBy, {
+      boardId,
+      proposalId: existing.id,
+      status: AiProposalStatus.APPROVED,
+    });
+    await emitBoardChange(boardId, 'BOARD_CHANGED').catch(() => undefined);
+  }
+
+  return txOut;
+}

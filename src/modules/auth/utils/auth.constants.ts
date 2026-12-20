@@ -23,6 +23,10 @@ export const AUTH_ROUTE = {
   googleOAuth: '/oauth/google',
   googleOAuthStart: '/start',
   googleOAuthCallback: '/callback',
+  githubOAuth: '/oauth/github',
+  githubOAuthStart: '/start',
+  githubOAuthCallback: '/callback',
+  avatar: '/me/avatar',
 } as const;
 
 export const AUTH_CACHE_KEY = {
@@ -36,4 +40,10 @@ export const AUTH_CACHE_KEY = {
 export const GOOGLE_OAUTH = {
   provider: 'GOOGLE',
   scopes: ['openid', 'email', 'profile'],
+} as const;
+
+export const GITHUB_OAUTH = {
+  provider: 'GITHUB',
+  loginScopes: ['read:user', 'user:email'],
+  connectRepoScopes: ['repo', 'admin:repo_hook'],
 } as const;

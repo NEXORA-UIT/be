@@ -7,6 +7,8 @@ export const REALTIME_EVENTS = {
   CARD_DELETED: 'CARD_DELETED',
   LIST_REORDERED: 'LIST_REORDERED',
   COMMENT_ADDED: 'COMMENT_ADDED',
+  NOTIFICATION_CREATED: 'NOTIFICATION_CREATED',
+  AI_PROPOSAL_UPDATED: 'AI_PROPOSAL_UPDATED',
 } as const;
 
 export type RealtimeEventType = (typeof REALTIME_EVENTS)[keyof typeof REALTIME_EVENTS];
@@ -85,4 +87,24 @@ export interface CommentAddedPayload {
   cardId: string;
   comment: unknown;
   commentsCount: number;
+}
+
+export interface NotificationCreatedPayload {
+  change: 'notifications';
+  notificationId?: string;
+}
+
+export interface AiProposalUpdatedPayload {
+  proposalId: string;
+  boardId: string;
+  status: string;
+  actionType?: string;
+}
+
+export interface UserRealtimeEnvelope<T = unknown> {
+  event: RealtimeEventType;
+  eventId: string;
+  occurredAt: string;
+  userId: string;
+  data: T;
 }

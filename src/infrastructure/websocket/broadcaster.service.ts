@@ -1,7 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { prisma } from '../database/prisma.js';
 import { connectionRegistry } from './connection.registry.js';
-import type { RealtimeEnvelope, RealtimeEventType, RealtimeActor } from './websocket.types.js';
+import type {
+  RealtimeEnvelope,
+  RealtimeEventType,
+  RealtimeActor,
+  UserRealtimeEnvelope,
+} from './websocket.types.js';
 
 export type UserOrActor = string | RealtimeActor;
 
@@ -62,6 +67,52 @@ export function broadcastToBoard<T>(options: BroadcastEventOptions<T>): void {
     } catch (syncError: any) {
       console.error(
         `[Broadcaster] Sync error broadcasting to board ${options.boardId}:`,
+        syncError?.message,
+      );
+    }
+  });
+}
+
+export interface SendToUserOptions<T> {
+  userId: string;
+  event: RealtimeEventType;
+  data: T;
+  occurredAt?: string;
+}
+
+export function sendToUser<T>(options: SendToUserOptions<T>): void {
+  queueMicrotask(() => {
+    try {
+      const envelope: UserRealtimeEnvelope<T> = {
+        event: options.event,
+        eventId: randomUUID(),
+        occurredAt: options.occurredAt ?? new Date().toISOString(),
+        userId: options.userId,
+        data: options.data,
+      };
+
+      const payload = JSON.stringify(envelope);
+      const sockets = connectionRegistry.getSocketsByUser(options.userId);
+
+      for (const socket of sockets) {
+        try {
+          if (socket.readyState === 1 /* OPEN */) {
+            socket.send(payload, (error) => {
+              if (error) {
+                console.error(
+                  `[Broadcaster] Socket write error to user ${options.userId}:`,
+                  error.message,
+                );
+              }
+            });
+          }
+        } catch (socketError: any) {
+          console.error('[Broadcaster] Failed to dispatch to user socket:', socketError?.message);
+        }
+      }
+    } catch (syncError: any) {
+      console.error(
+        `[Broadcaster] Sync error sending to user ${options.userId}:`,
         syncError?.message,
       );
     }

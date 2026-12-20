@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { prisma } from '../database/prisma.js';
-import { broadcastToBoard } from '../websocket/broadcaster.service.js';
+import { broadcastToBoard, sendToUser } from '../websocket/broadcaster.service.js';
 import { connectionRegistry } from '../websocket/connection.registry.js';
-import { REALTIME_EVENTS } from '../websocket/websocket.types.js';
+import { REALTIME_EVENTS, type AiProposalUpdatedPayload } from '../websocket/websocket.types.js';
 
 export type BoardChangeEvent = {
   boardId: string;
@@ -51,6 +51,19 @@ export async function emitBoardChange(boardId: string, change: string) {
 
 export function emitUserChange(userId: string, change: 'notifications') {
   gateway?.emitUserChange(userId, change);
+  sendToUser({
+    userId,
+    event: REALTIME_EVENTS.NOTIFICATION_CREATED,
+    data: { change },
+  });
+}
+
+export function emitAiProposalUpdated(userId: string, data: AiProposalUpdatedPayload) {
+  sendToUser({
+    userId,
+    event: REALTIME_EVENTS.AI_PROPOSAL_UPDATED,
+    data,
+  });
 }
 
 export async function emitWorkspaceChange(workspaceId: string, change: string) {

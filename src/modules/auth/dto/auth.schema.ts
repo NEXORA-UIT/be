@@ -21,17 +21,30 @@ export const resetPasswordSchema = z.strictObject({
   newPassword: password,
 });
 export const verifyRegistrationSchema = z.strictObject({ token: z.string().min(1) });
+const localAvatarPath = z.string().regex(/^\/api\/v1\/auth\/avatars\/[0-9a-fA-F-]+$/);
+
 export const updateProfileSchema = z
   .strictObject({
     fullName: z.string().trim().min(1).max(100).optional(),
     avatarUrl: z
-      .url({ protocol: /^https?$/ })
+      .union([z.url({ protocol: /^https?$/ }), localAvatarPath])
       .nullable()
       .optional(),
+    headline: z.string().trim().max(160).nullable().optional(),
+    skills: z.array(z.string().trim().min(1).max(60)).max(30).optional(),
+    bio: z.string().trim().max(1000).nullable().optional(),
   })
-  .refine((profile) => profile.fullName !== undefined || profile.avatarUrl !== undefined, {
-    message: 'Cần cung cấp ít nhất một trường hồ sơ để cập nhật',
-  });
+  .refine(
+    (profile) =>
+      profile.fullName !== undefined ||
+      profile.avatarUrl !== undefined ||
+      profile.headline !== undefined ||
+      profile.skills !== undefined ||
+      profile.bio !== undefined,
+    {
+      message: 'Cần cung cấp ít nhất một trường hồ sơ để cập nhật',
+    },
+  );
 
 export type RegisterDto = z.infer<typeof registerSchema>;
 export type LoginDto = z.infer<typeof loginSchema>;

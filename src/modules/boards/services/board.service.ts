@@ -6,7 +6,7 @@ import { requireWorkspaceAccess } from '../../../shared/authorization/access.ser
 import { AppError } from '../../../shared/errors/app.error.js';
 import { ERROR_CODE } from '../../../shared/errors/error-code.js';
 import { removeCardAssignments } from '../../cards/child-resources/assignment-cleanup.js';
-import type { CreateBoardDto, UpdateBoardDto } from '../dto/board.schema.js';
+import type { CreateBoardDto, UpdateBoardDto, UpdateBoardMemberDto } from '../dto/board.schema.js';
 import { runBoardTransaction } from './board-transaction.service.js';
 
 const DEFAULT_LISTS = [
@@ -335,6 +335,31 @@ export async function addBoardMember(userId: string, boardId: string, targetUser
       if (isUniqueConstraintError(error)) throw conflict('Thành viên đã tham gia Board');
       throw error;
     }
+  });
+}
+
+export async function updateBoardMember(
+  userId: string,
+  boardId: string,
+  targetUserId: string,
+  input: UpdateBoardMemberDto,
+) {
+  return runBoardTransaction(async (transaction) => {
+    await requireBoardManagementInTransaction(transaction, userId, boardId);
+    const existing = await transaction.boardMembership.findUnique({
+      where: { boardId_userId: { boardId, userId: targetUserId } },
+    });
+    if (!existing) throw accessErrors.notFound('Thành viên Board');
+    return transaction.boardMembership.update({
+      where: { id: existing.id },
+      data: {
+        ...(input.specialty !== undefined ? { specialty: input.specialty } : {}),
+        ...(input.skills !== undefined ? { skills: input.skills } : {}),
+        ...(input.maxActiveCards !== undefined ? { maxActiveCards: input.maxActiveCards } : {}),
+        ...(input.githubUsername !== undefined ? { githubUsername: input.githubUsername } : {}),
+      },
+      include: { user: { select: { id: true, email: true, fullName: true, avatarUrl: true } } },
+    });
   });
 }
 

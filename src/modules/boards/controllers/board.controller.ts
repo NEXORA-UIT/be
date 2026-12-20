@@ -12,6 +12,7 @@ import {
   removeBoardMember,
   restoreBoard,
   updateBoard,
+  updateBoardMember,
 } from '../services/board.service.js';
 import { parseBoardListQuery } from '../dto/board.schema.js';
 
@@ -86,6 +87,16 @@ export async function addBoardMemberController(request: Request, response: Respo
     request.body.userId,
   );
   response.status(201).json({ success: true, data: member });
+}
+
+export async function updateBoardMemberController(request: Request, response: Response) {
+  const member = await updateBoardMember(
+    request.auth.userId,
+    routeParam(request, 'boardId'),
+    routeParam(request, 'userId'),
+    request.body,
+  );
+  response.json({ success: true, data: member });
 }
 
 export async function removeBoardMemberController(request: Request, response: Response) {
