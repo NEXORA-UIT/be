@@ -1,4 +1,5 @@
 import { AppError } from '../../../shared/errors/app.error.js';
+import { recordSecurityIncident } from '../../system-admin/services/security-incident.service.js';
 
 type FirewallScanResponse = {
   risk_score?: number;
@@ -76,6 +77,15 @@ export async function assertPromptSafe(
   }
 
   if (data.action === 'BLOCK') {
+    const findingsText = (data.findings ?? []).slice(0, 5).join(', ');
+    void recordSecurityIncident({
+      incidentType: 'PROMPT_INJECTION',
+      severity: 'HIGH',
+      actionTaken: 'BLOCKED',
+      summary: findingsText
+        ? `Prompt injection blocked (${source}): ${findingsText}`
+        : `Prompt injection blocked (${source})`,
+    });
     throw new AppError(
       400,
       'PROMPT_INJECTION_BLOCKED',
@@ -161,9 +171,27 @@ export async function scanOutputWithFirewall(
     return fallback;
   }
 
+  const alertTriggered = Boolean(data.alertTriggered);
+  const canaryLeaked = Boolean(data.canary_leaked);
+  if (canaryLeaked) {
+    void recordSecurityIncident({
+      incidentType: 'CANARY_LEAK',
+      severity: 'CRITICAL',
+      actionTaken: 'REDACTED',
+      summary: 'Canary token leak detected in AI output and redacted',
+    });
+  } else if (alertTriggered) {
+    void recordSecurityIncident({
+      incidentType: 'OUTPUT_DLP',
+      severity: 'HIGH',
+      actionTaken: 'REDACTED',
+      summary: 'Sensitive secret pattern detected in AI output and redacted',
+    });
+  }
+
   return {
     redactedText: typeof data.redacted_text === 'string' ? data.redacted_text : text,
-    alertTriggered: Boolean(data.alertTriggered),
-    canaryLeaked: Boolean(data.canary_leaked),
+    alertTriggered,
+    canaryLeaked,
   };
 }

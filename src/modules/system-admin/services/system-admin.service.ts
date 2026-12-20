@@ -1,4 +1,4 @@
-import { SystemRole, UserStatus } from '@prisma/client';
+import { type Prisma, SystemRole, UserStatus } from '@prisma/client';
 import { prisma } from '../../../infrastructure/database/prisma.js';
 import {
   disconnectRealtimeUser,
@@ -9,6 +9,7 @@ import { AppError } from '../../../shared/errors/app.error.js';
 import { logoutAll } from '../../auth/services/token.service.js';
 import { buildFirewallHeaders } from '../../ai/utils/prompt-firewall.util.js';
 import { getVaultHealth } from './credential-broker.service.js';
+import { recordSecurityIncident } from './security-incident.service.js';
 
 export async function getAiKillSwitch() {
   const setting = await prisma.systemSetting.upsert({
@@ -354,12 +355,151 @@ export async function panicRevokeAllTokens(
     revokedAt: now.toISOString(),
   });
 
+  await recordSecurityIncident({
+    userId: actorUserId,
+    incidentType: 'PANIC_REVOKE',
+    severity: 'CRITICAL',
+    actionTaken: 'REVOKED',
+    summary: `Panic revoke executed: ${githubCount} GitHub tokens, ${oauthCount} OAuth tokens, ${revokedSessions} sessions revoked`,
+  });
+
   return {
     revokedGithubTokens: githubCount,
     revokedOAuthTokens: oauthCount,
     revokedSessions,
     revokedAt: now.toISOString(),
   };
+}
+
+export async function listSecurityIncidents(params: {
+  page: number;
+  limit: number;
+  incidentType?: string;
+  severity?: string;
+  includeSynthetic?: boolean;
+}) {
+  const where: Prisma.SecurityIncidentWhereInput = {};
+  if (params.incidentType) {
+    where.incidentType = params.incidentType;
+  }
+  if (params.severity) {
+    where.severity = params.severity;
+  }
+  if (!params.includeSynthetic) {
+    where.isSynthetic = false;
+  }
+
+  const [total, rows] = await Promise.all([
+    prisma.securityIncident.count({ where }),
+    prisma.securityIncident.findMany({
+      where,
+      orderBy: { createdAt: 'desc' },
+      skip: (params.page - 1) * params.limit,
+      take: params.limit,
+    }),
+  ]);
+
+  const userIds = Array.from(
+    new Set(rows.map((r) => r.userId).filter((id): id is string => Boolean(id))),
+  );
+  const users =
+    userIds.length > 0
+      ? await prisma.user.findMany({
+          where: { id: { in: userIds } },
+          select: { id: true, email: true, fullName: true, status: true },
+        })
+      : [];
+  const userMap = new Map(users.map((u) => [u.id, u]));
+
+  return {
+    items: rows.map((row) => ({
+      id: row.id,
+      userId: row.userId,
+      user: row.userId ? userMap.get(row.userId) ?? null : null,
+      workspaceId: row.workspaceId,
+      boardId: row.boardId,
+      incidentType: row.incidentType,
+      severity: row.severity,
+      actionTaken: row.actionTaken,
+      summary: row.summary,
+      isSynthetic: row.isSynthetic,
+      createdAt: row.createdAt.toISOString(),
+    })),
+    total,
+    page: params.page,
+    limit: params.limit,
+  };
+}
+
+type AiUsageWindowSummary = {
+  totalPromptTokens: number;
+  totalCompletionTokens: number;
+  totalEstimatedCostUsd: number;
+  requestCount: number;
+  byProvider: Array<{
+    provider: string;
+    promptTokens: number;
+    completionTokens: number;
+    estimatedCostUsd: number;
+    requestCount: number;
+  }>;
+};
+
+async function aggregateAiUsageSince(since: Date): Promise<AiUsageWindowSummary> {
+  const rows = await prisma.aiUsageLog.groupBy({
+    by: ['provider'],
+    where: { createdAt: { gte: since } },
+    _sum: {
+      promptTokens: true,
+      completionTokens: true,
+      estimatedCostUsd: true,
+    },
+    _count: { _all: true },
+  });
+
+  let totalPromptTokens = 0;
+  let totalCompletionTokens = 0;
+  let totalEstimatedCostUsd = 0;
+  let requestCount = 0;
+
+  const byProvider = rows.map((r) => {
+    const promptTokens = r._sum.promptTokens ?? 0;
+    const completionTokens = r._sum.completionTokens ?? 0;
+    const estimatedCostUsd = Number((r._sum.estimatedCostUsd ?? 0).toFixed(6));
+    const count = r._count._all;
+    totalPromptTokens += promptTokens;
+    totalCompletionTokens += completionTokens;
+    totalEstimatedCostUsd += estimatedCostUsd;
+    requestCount += count;
+    return {
+      provider: r.provider,
+      promptTokens,
+      completionTokens,
+      estimatedCostUsd,
+      requestCount: count,
+    };
+  });
+
+  return {
+    totalPromptTokens,
+    totalCompletionTokens,
+    totalEstimatedCostUsd: Number(totalEstimatedCostUsd.toFixed(6)),
+    requestCount,
+    byProvider,
+  };
+}
+
+export async function getAiUsageSummary() {
+  const now = Date.now();
+  const since24h = new Date(now - 24 * 60 * 60 * 1000);
+  const since7d = new Date(now - 7 * 24 * 60 * 60 * 1000);
+
+  const [last24h, last7d] = await Promise.all([
+    aggregateAiUsageSince(since24h),
+    aggregateAiUsageSince(since7d),
+  ]);
+
+  return { last24h, last7d };
 }
 
 export { SystemRole };

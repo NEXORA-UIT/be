@@ -11,9 +11,11 @@ import { AppError } from '../../../shared/errors/app.error.js';
 import { requireAuth } from '../../auth/middlewares/require-auth.middleware.js';
 import {
   getAiKillSwitch,
+  getAiUsageSummary,
   getSecurityOverview,
   listAdminUsers,
   listAdminWorkspaces,
+  listSecurityIncidents,
   panicRevokeAllTokens,
   setAiKillSwitch,
   updateAdminUserStatus,
@@ -191,5 +193,43 @@ systemAdminRouter.post(
         revokeSessions: parsed.data.revokeSessions,
       }),
     });
+  }),
+);
+
+systemAdminRouter.get(
+  '/security/incidents',
+  wrap(async (request, response) => {
+    const page = pageSchema.safeParse(request.query.page);
+    const limit = limitSchema.safeParse(request.query.limit);
+    if (!page.success || !limit.success) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Invalid pagination parameters');
+    }
+    const incidentType =
+      typeof request.query.incidentType === 'string' && request.query.incidentType.trim()
+        ? request.query.incidentType.trim().toUpperCase()
+        : undefined;
+    const severity =
+      typeof request.query.severity === 'string' && request.query.severity.trim()
+        ? request.query.severity.trim().toUpperCase()
+        : undefined;
+    const includeSynthetic = request.query.includeSynthetic === 'true';
+
+    response.json({
+      success: true,
+      data: await listSecurityIncidents({
+        page: page.data,
+        limit: limit.data,
+        incidentType,
+        severity,
+        includeSynthetic,
+      }),
+    });
+  }),
+);
+
+systemAdminRouter.get(
+  '/ai-usage/summary',
+  wrap(async (_request, response) => {
+    response.json({ success: true, data: await getAiUsageSummary() });
   }),
 );

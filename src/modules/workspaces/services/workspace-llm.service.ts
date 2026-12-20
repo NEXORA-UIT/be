@@ -1,0 +1,313 @@
+import { SystemRole, WorkspaceRole } from '@prisma/client';
+import { prisma } from '../../../infrastructure/database/prisma.js';
+import { AppError } from '../../../shared/errors/app.error.js';
+import { decryptSecret, encryptSecret } from '../../../shared/utils/crypto.util.js';
+import { assertAiEnabled } from '../../system-admin/middlewares/ai-kill-switch.middleware.js';
+
+export const LLM_PROVIDERS = ['deepseek', 'gemini', 'openai'] as const;
+export type LlmProvider = (typeof LLM_PROVIDERS)[number];
+
+/**
+ * STRICT SSRF-safe domain allowlist for live API key verification.
+ * No arbitrary URLs or user-supplied base URLs are ever permitted.
+ */
+export const LLM_PROVIDER_TEST_ENDPOINTS: Record<LlmProvider, string> = {
+  deepseek: 'https://api.deepseek.com/v1/models',
+  gemini: 'https://generativelanguage.googleapis.com/v1beta/models',
+  openai: 'https://api.openai.com/v1/models',
+};
+
+const TEST_TIMEOUT_MS = 8_000;
+
+export type MaskedWorkspaceLlmConfig = {
+  workspaceId: string;
+  provider: LlmProvider;
+  fallbackProvider: LlmProvider | null;
+  modelName: string | null;
+  fallbackModelName: string | null;
+  maskedApiKey: string;
+  keyLast4: string;
+  keyVersion: number;
+  isEnabled: boolean;
+  lastTestedAt: string | null;
+  lastTestStatus: string | null;
+  updatedBy: string;
+  updatedAt: string;
+};
+
+export type UpsertWorkspaceLlmConfigInput = {
+  provider: LlmProvider;
+  fallbackProvider?: LlmProvider | null;
+  modelName?: string | null;
+  fallbackModelName?: string | null;
+  apiKey?: string;
+  isEnabled?: boolean;
+};
+
+export type LlmKeyTestResult = {
+  provider: LlmProvider;
+  endpoint: string;
+  ok: boolean;
+  statusCode: number | null;
+  latencyMs: number;
+  message: string;
+  testedAt: string;
+};
+
+/**
+ * Fallback chain rule:
+ * Fallback ONLY on HTTP 429 (rate limit), 5xx (provider outage), or
+ * timeout/network error (no HTTP status code).
+ * NEVER fallback on 401/403/400/404 or Prompt Firewall blocks.
+ */
+export function shouldFallbackOnLlmStatus(statusCode?: number | null): boolean {
+  if (statusCode === undefined || statusCode === null) {
+    return true; // timeout / network error
+  }
+  return statusCode === 429 || (statusCode >= 500 && statusCode <= 599);
+}
+
+function maskKeyLast4(keyLast4: string): string {
+  return `****${keyLast4}`;
+}
+
+function extractLast4(apiKey: string): string {
+  const trimmed = apiKey.trim();
+  return trimmed.slice(-4);
+}
+
+function toMaskedDto(row: {
+  workspaceId: string;
+  provider: string;
+  fallbackProvider: string | null;
+  modelName: string | null;
+  fallbackModelName: string | null;
+  keyLast4: string;
+  keyVersion: number;
+  isEnabled: boolean;
+  lastTestedAt: Date | null;
+  lastTestStatus: string | null;
+  updatedBy: string;
+  updatedAt: Date;
+}): MaskedWorkspaceLlmConfig {
+  return {
+    workspaceId: row.workspaceId,
+    provider: row.provider as LlmProvider,
+    fallbackProvider: (row.fallbackProvider as LlmProvider | null) ?? null,
+    modelName: row.modelName,
+    fallbackModelName: row.fallbackModelName,
+    maskedApiKey: maskKeyLast4(row.keyLast4),
+    keyLast4: row.keyLast4,
+    keyVersion: row.keyVersion,
+    isEnabled: row.isEnabled,
+    lastTestedAt: row.lastTestedAt ? row.lastTestedAt.toISOString() : null,
+    lastTestStatus: row.lastTestStatus,
+    updatedBy: row.updatedBy,
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+export async function assertWorkspaceOwnerOrSystemAdmin(
+  workspaceId: string,
+  userId: string,
+  systemRole: SystemRole,
+): Promise<void> {
+  if (systemRole === SystemRole.SYSTEM_ADMIN) {
+    return;
+  }
+  const membership = await prisma.workspaceMembership.findUnique({
+    where: {
+      workspaceId_userId: { workspaceId, userId },
+    },
+    select: { role: true, endedAt: true },
+  });
+  if (!membership || membership.endedAt || membership.role !== WorkspaceRole.OWNER) {
+    throw new AppError(
+      403,
+      'FORBIDDEN',
+      'Only Workspace OWNER or System Administrator can manage BYOK LLM keys',
+    );
+  }
+}
+
+export async function getWorkspaceLlmConfig(
+  workspaceId: string,
+): Promise<MaskedWorkspaceLlmConfig | null> {
+  const row = await prisma.workspaceLlmConfig.findUnique({
+    where: { workspaceId },
+  });
+  return row ? toMaskedDto(row) : null;
+}
+
+export async function upsertWorkspaceLlmConfig(
+  workspaceId: string,
+  actorUserId: string,
+  input: UpsertWorkspaceLlmConfigInput,
+): Promise<MaskedWorkspaceLlmConfig> {
+  const existing = await prisma.workspaceLlmConfig.findUnique({
+    where: { workspaceId },
+  });
+
+  if (!existing && (!input.apiKey || !input.apiKey.trim())) {
+    throw new AppError(400, 'VALIDATION_ERROR', 'API key is required when creating LLM config');
+  }
+
+  if (existing) {
+    const rotatingKey = Boolean(input.apiKey && input.apiKey.trim());
+    const trimmedKey = rotatingKey ? input.apiKey!.trim() : null;
+    const updated = await prisma.workspaceLlmConfig.update({
+      where: { workspaceId },
+      data: {
+        provider: input.provider,
+        fallbackProvider: input.fallbackProvider ?? null,
+        modelName: input.modelName?.trim() || null,
+        fallbackModelName: input.fallbackModelName?.trim() || null,
+        isEnabled: input.isEnabled ?? existing.isEnabled,
+        updatedBy: actorUserId,
+        ...(trimmedKey
+          ? {
+              encryptedApiKey: encryptSecret(trimmedKey),
+              keyLast4: extractLast4(trimmedKey),
+              keyVersion: { increment: 1 },
+            }
+          : {}),
+      },
+    });
+    return toMaskedDto(updated);
+  }
+
+  const trimmedKey = input.apiKey!.trim();
+  const created = await prisma.workspaceLlmConfig.create({
+    data: {
+      workspaceId,
+      provider: input.provider,
+      fallbackProvider: input.fallbackProvider ?? null,
+      modelName: input.modelName?.trim() || null,
+      fallbackModelName: input.fallbackModelName?.trim() || null,
+      encryptedApiKey: encryptSecret(trimmedKey),
+      keyLast4: extractLast4(trimmedKey),
+      keyVersion: 1,
+      isEnabled: input.isEnabled ?? true,
+      updatedBy: actorUserId,
+    },
+  });
+  return toMaskedDto(created);
+}
+
+export async function deleteWorkspaceLlmConfig(workspaceId: string): Promise<void> {
+  await prisma.workspaceLlmConfig.deleteMany({
+    where: { workspaceId },
+  });
+}
+
+/**
+ * Resolves the active Workspace BYOK config for runtime AI execution.
+ * ALWAYS checks the Global AI Kill-Switch FIRST so System Admin can stop all AI traffic.
+ */
+export async function resolveWorkspaceLlmKeyForRuntime(workspaceId: string): Promise<{
+  provider: LlmProvider;
+  fallbackProvider: LlmProvider | null;
+  modelName: string | null;
+  fallbackModelName: string | null;
+  apiKey: string;
+} | null> {
+  // Global AI Kill-Switch ALWAYS overrides Workspace BYOK
+  await assertAiEnabled();
+
+  const row = await prisma.workspaceLlmConfig.findUnique({
+    where: { workspaceId },
+  });
+  if (!row || !row.isEnabled) {
+    return null;
+  }
+
+  return {
+    provider: row.provider as LlmProvider,
+    fallbackProvider: (row.fallbackProvider as LlmProvider | null) ?? null,
+    modelName: row.modelName,
+    fallbackModelName: row.fallbackModelName,
+    apiKey: decryptSecret(row.encryptedApiKey),
+  };
+}
+
+export async function testWorkspaceLlmKey(
+  workspaceId: string,
+  options: {
+    provider?: LlmProvider;
+    apiKey?: string;
+    fetchImpl?: typeof fetch;
+  } = {},
+): Promise<LlmKeyTestResult> {
+  const existing = await prisma.workspaceLlmConfig.findUnique({
+    where: { workspaceId },
+  });
+
+  const provider = options.provider ?? (existing?.provider as LlmProvider | undefined);
+  if (!provider || !(provider in LLM_PROVIDER_TEST_ENDPOINTS)) {
+    throw new AppError(400, 'VALIDATION_ERROR', 'Unsupported LLM provider');
+  }
+
+  const endpoint = LLM_PROVIDER_TEST_ENDPOINTS[provider];
+  const rawApiKey = options.apiKey?.trim()
+    ? options.apiKey.trim()
+    : existing
+      ? decryptSecret(existing.encryptedApiKey)
+      : null;
+
+  if (!rawApiKey) {
+    throw new AppError(400, 'VALIDATION_ERROR', 'No API key provided or stored to test');
+  }
+
+  const fetchFn = options.fetchImpl ?? fetch;
+  const startedAt = Date.now();
+  const testedAt = new Date();
+  let ok = false;
+  let statusCode: number | null = null;
+  let message = 'Unknown error';
+
+  try {
+    const url = provider === 'gemini' ? `${endpoint}?key=${encodeURIComponent(rawApiKey)}` : endpoint;
+    const headers: Record<string, string> =
+      provider === 'gemini' ? {} : { Authorization: `Bearer ${rawApiKey}` };
+
+    const response = await fetchFn(url, {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(TEST_TIMEOUT_MS),
+    });
+    statusCode = response.status;
+    ok = response.ok;
+    message = response.ok
+      ? `Key verified (${response.status} OK)`
+      : `Provider rejected key (HTTP ${response.status})`;
+  } catch (err) {
+    ok = false;
+    statusCode = null;
+    message =
+      err instanceof Error && err.name === 'TimeoutError'
+        ? `Request timed out after ${TEST_TIMEOUT_MS}ms`
+        : 'Network error reaching provider endpoint';
+  }
+
+  const latencyMs = Date.now() - startedAt;
+
+  if (existing) {
+    await prisma.workspaceLlmConfig.update({
+      where: { workspaceId },
+      data: {
+        lastTestedAt: testedAt,
+        lastTestStatus: ok ? 'OK' : `FAILED:${statusCode ?? 'NETWORK'}`,
+      },
+    });
+  }
+
+  return {
+    provider,
+    endpoint,
+    ok,
+    statusCode,
+    latencyMs,
+    message,
+    testedAt: testedAt.toISOString(),
+  };
+}

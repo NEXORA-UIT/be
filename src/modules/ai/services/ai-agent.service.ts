@@ -333,6 +333,48 @@ export async function streamAgentChat(
             ? { proposals: scannedProposals ?? [] }
             : {}),
       };
+
+      // Best-effort token & cost usage logging
+      try {
+        const usage =
+          donePayload.usage && typeof donePayload.usage === 'object'
+            ? (donePayload.usage as Record<string, unknown>)
+            : null;
+        const promptTokens =
+          typeof usage?.prompt_tokens === 'number' && usage.prompt_tokens >= 0
+            ? Math.round(usage.prompt_tokens)
+            : Math.max(1, Math.ceil((input.question?.length ?? 0) / 4));
+        const completionTokens =
+          typeof usage?.completion_tokens === 'number' && usage.completion_tokens >= 0
+            ? Math.round(usage.completion_tokens)
+            : Math.max(1, Math.ceil(answerText.length / 4));
+        const provider =
+          typeof donePayload.provider === 'string' && donePayload.provider.trim()
+            ? donePayload.provider.trim().toLowerCase()
+            : 'deepseek';
+        const model =
+          typeof donePayload.model === 'string' && donePayload.model.trim()
+            ? donePayload.model.trim()
+            : 'default';
+        const estimatedCostUsd = Number(
+          ((promptTokens * 0.00000014) + (completionTokens * 0.00000028)).toFixed(6),
+        );
+        void prisma.aiUsageLog
+          .create({
+            data: {
+              boardId,
+              userId,
+              provider,
+              model,
+              promptTokens,
+              completionTokens,
+              estimatedCostUsd,
+            },
+          })
+          .catch(() => undefined);
+      } catch {
+        // Non-blocking best-effort usage log
+      }
       writeSse(response, 'done', safeDonePayload);
       const citations = Array.isArray(scannedCitations)
         ? (scannedCitations as Prisma.InputJsonValue)
