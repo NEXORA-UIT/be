@@ -1,0 +1,480 @@
+import 'dotenv/config';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import type { Server } from 'node:http';
+import { after, before, describe, it } from 'node:test';
+import express from 'express';
+import {
+  AiActionType,
+  AiProposalStatus,
+  BoardRole,
+  SystemRole,
+  UserStatus,
+  WorkspaceRole,
+} from '@prisma/client';
+import { app } from '../../src/app.js';
+import { prisma } from '../../src/infrastructure/database/prisma.js';
+import { issueTokens } from '../../src/modules/auth/services/token.service.js';
+import { createBoard } from '../../src/modules/boards/services/board.service.js';
+import { createWorkspace } from '../../src/modules/workspaces/services/workspace.service.js';
+
+describe('WS-4 AI/HITL (be#12) & WS-5 System Admin + TC-HITL-01..06 (be#13)', () => {
+  const userIds: string[] = [];
+  const workspaceIds: string[] = [];
+  let appServer: Server;
+  let aiStubServer: Server;
+  let baseUrl: string;
+  const originalAiUrl = process.env.AI_SERVICE_URL;
+  const originalAiKey = process.env.AI_SERVICE_API_KEY;
+  const originalInternalKey = process.env.INTERNAL_SERVICE_KEY;
+
+  let stubProposalListId = '';
+
+  before(async () => {
+    const aiStub = express();
+    aiStub.use(express.json({ limit: '256kb' }));
+    aiStub.post('/v1/agent/chat/stream', (req, res) => {
+      res.status(200);
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.flushHeaders();
+      const boardId = req.body.board_id;
+      res.write(
+        `event: start\ndata: ${JSON.stringify({ request_id: 'r1', board_id: boardId })}\n\n`,
+      );
+      res.write(
+        `event: delta\ndata: ${JSON.stringify({ text: 'Here is a plan (token ghp_leaked1234567890).' })}\n\n`,
+      );
+      res.write(
+        `event: done\ndata: ${JSON.stringify({
+          answer: 'Here is a plan (token ghp_leaked1234567890 and AIzaSySecretKey1234567890).',
+          citations: [],
+          tool_calls: [],
+          is_persisted: false,
+          proposals: [
+            {
+              actionType: 'CREATE_CARD',
+              summary: 'Create Sprint Kickoff card',
+              payload: { listId: stubProposalListId, title: 'Sprint Kickoff' },
+            },
+          ],
+        })}\n\n`,
+      );
+      res.end();
+    });
+
+    aiStubServer = aiStub.listen(0);
+    await new Promise<void>((resolve) => aiStubServer.once('listening', resolve));
+    const aiAddr = aiStubServer.address();
+    if (!aiAddr || typeof aiAddr === 'string') throw new Error('AI stub failed');
+
+    process.env.AI_SERVICE_URL = `http://127.0.0.1:${aiAddr.port}`;
+    process.env.AI_SERVICE_API_KEY = 'ws4-ai-key';
+    process.env.INTERNAL_SERVICE_KEY = 'ws4-internal-key';
+
+    appServer = app.listen(0);
+    await new Promise<void>((resolve) => appServer.once('listening', resolve));
+    const addr = appServer.address();
+    if (!addr || typeof addr === 'string') throw new Error('App failed');
+    baseUrl = `http://127.0.0.1:${addr.port}/api/v1`;
+  });
+
+  after(async () => {
+    process.env.AI_SERVICE_URL = originalAiUrl;
+    process.env.AI_SERVICE_API_KEY = originalAiKey;
+    process.env.INTERNAL_SERVICE_KEY = originalInternalKey;
+    await prisma.systemSetting.upsert({
+      where: { id: 'default' },
+      update: { isAiDisabled: false, maintenanceMessage: null },
+      create: { id: 'default', isAiDisabled: false },
+    });
+    await prisma.workspace.deleteMany({ where: { id: { in: workspaceIds } } });
+    await prisma.user.deleteMany({ where: { id: { in: userIds } } });
+    await new Promise<void>((resolve) => appServer.close(() => resolve()));
+    await new Promise<void>((resolve) => aiStubServer.close(() => resolve()));
+    await prisma.$disconnect();
+  });
+
+  async function createActor(name: string, systemRole: SystemRole = SystemRole.USER) {
+    const user = await prisma.user.create({
+      data: { email: `${name}-${randomUUID()}@ws45.test`, fullName: name, systemRole },
+    });
+    userIds.push(user.id);
+    const tokens = await issueTokens(user.id);
+    return { user, token: tokens.accessToken };
+  }
+
+  async function createFixture() {
+    const admin = await createActor('sysadmin', SystemRole.SYSTEM_ADMIN);
+    const owner = await createActor('owner');
+    const pm = await createActor('pm');
+    const member = await createActor('member');
+
+    const workspace = await createWorkspace(owner.user.id, { name: `WS45 ${randomUUID()}` });
+    workspaceIds.push(workspace.id);
+    await prisma.workspaceMembership.createMany({
+      data: [
+        { workspaceId: workspace.id, userId: pm.user.id, role: WorkspaceRole.MEMBER },
+        { workspaceId: workspace.id, userId: member.user.id, role: WorkspaceRole.MEMBER },
+      ],
+    });
+    const board = await createBoard(owner.user.id, workspace.id, { name: `B45 ${randomUUID()}` });
+    await prisma.boardMembership.deleteMany({ where: { boardId: board.id, role: BoardRole.PM } });
+    await prisma.boardMembership.createMany({
+      data: [
+        { boardId: board.id, userId: pm.user.id, role: BoardRole.PM },
+        { boardId: board.id, userId: member.user.id, role: BoardRole.MEMBER },
+      ],
+    });
+    const todoList = await prisma.list.findFirstOrThrow({
+      where: { boardId: board.id, statusGroup: 'TODO' },
+    });
+    const doneList = await prisma.list.findFirstOrThrow({
+      where: { boardId: board.id, statusGroup: 'DONE' },
+    });
+    return { admin, owner, pm, member, workspace, board, todoList, doneList };
+  }
+
+  it('supports specialty APIs, internal board context APIs, and AI SSE proxy with RBAC & redaction', async () => {
+    const { pm, member, board, todoList } = await createFixture();
+    stubProposalListId = todoList.id;
+
+    // 1. Specialty APIs
+    const meRes = await fetch(`${baseUrl}/auth/me`, {
+      method: 'PATCH',
+      headers: { authorization: `Bearer ${member.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        headline: 'Backend Engineer',
+        skills: ['TypeScript', 'PostgreSQL'],
+        bio: 'Builds reliable APIs',
+      }),
+    });
+    assert.equal(meRes.status, 200);
+    const meJson = (await meRes.json()) as { data: { headline: string; skills: string[] } };
+    assert.equal(meJson.data.headline, 'Backend Engineer');
+    assert.deepEqual(meJson.data.skills, ['TypeScript', 'PostgreSQL']);
+
+    const memberPatchRes = await fetch(`${baseUrl}/boards/${board.id}/members/${member.user.id}`, {
+      method: 'PATCH',
+      headers: { authorization: `Bearer ${pm.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        specialty: 'API Lead',
+        skills: ['Node.js'],
+        maxActiveCards: 8,
+        githubUsername: 'dev-octo',
+      }),
+    });
+    assert.equal(memberPatchRes.status, 200);
+    const memberPatchJson = (await memberPatchRes.json()) as {
+      data: { specialty: string; maxActiveCards: number; githubUsername: string };
+    };
+    assert.equal(memberPatchJson.data.specialty, 'API Lead');
+    assert.equal(memberPatchJson.data.maxActiveCards, 8);
+    assert.equal(memberPatchJson.data.githubUsername, 'dev-octo');
+
+    // Member cannot edit board member specialty
+    const forbiddenMemberPatch = await fetch(
+      `${baseUrl}/boards/${board.id}/members/${member.user.id}`,
+      {
+        method: 'PATCH',
+        headers: { authorization: `Bearer ${member.token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ specialty: 'Hacker' }),
+      },
+    );
+    assert.equal(forbiddenMemberPatch.status, 403);
+
+    // 2. Internal Board Context APIs
+    await prisma.quickNote.create({
+      data: { userId: member.user.id, content: 'Remember to benchmark pgvector' },
+    });
+    const internal = (path: string, key = 'ws4-internal-key') =>
+      fetch(`${baseUrl}/internal/boards/${board.id}/${path}`, {
+        headers: { 'x-internal-service-key': key },
+      });
+    assert.equal((await internal('summary', 'bad-key')).status, 401);
+
+    const summary = (await (await internal('summary')).json()) as {
+      board_id: string;
+      lists: unknown[];
+    };
+    assert.equal(summary.board_id, board.id);
+    assert.ok(summary.lists.length >= 3);
+
+    const cardsSearch = (await (await internal('cards/search?limit=10')).json()) as {
+      board_id: string;
+      cards: unknown[];
+    };
+    assert.equal(cardsSearch.board_id, board.id);
+
+    const notes = (await (await internal('quick-notes?query=pgvector')).json()) as {
+      board_id: string;
+      items: Array<{ content: string }>;
+    };
+    assert.equal(notes.board_id, board.id);
+    assert.equal(notes.items.length, 1);
+
+    const workload = (await (await internal('members-workload')).json()) as {
+      board_id: string;
+      members: Array<{ specialty: string | null; email?: string }>;
+    };
+    assert.equal(workload.board_id, board.id);
+    assert.ok(workload.members.some((m) => m.specialty === 'API Lead'));
+    assert.ok(workload.members.every((m) => m.email === undefined));
+
+    // 3. AI SSE Proxy: PM gets persisted proposal; Member gets read-only (0 proposals)
+    const pmChatRes = await fetch(`${baseUrl}/boards/${board.id}/ai/chat`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${pm.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ question: 'Plan the sprint' }),
+    });
+    assert.equal(pmChatRes.status, 200);
+    assert.equal(pmChatRes.headers.get('x-accel-buffering'), 'no');
+    const pmSse = await pmChatRes.text();
+    assert.ok(pmSse.includes('event: persisted'));
+    assert.ok(!pmSse.includes('ghp_leaked1234567890'));
+    assert.ok(!pmSse.includes('AIzaSySecretKey'));
+    const pmPersistedLine = pmSse.split('\n\n').find((block) => block.includes('event: persisted'));
+    const pmPersistedData = JSON.parse(pmPersistedLine!.split('data: ')[1]!) as {
+      messageId: string;
+      proposalIds: string[];
+    };
+    assert.equal(pmPersistedData.proposalIds.length, 1);
+
+    const memberChatRes = await fetch(`${baseUrl}/boards/${board.id}/ai/chat`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${member.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ question: 'Plan the sprint as member' }),
+    });
+    assert.equal(memberChatRes.status, 200);
+    const memberSse = await memberChatRes.text();
+    const memberPersistedLine = memberSse
+      .split('\n\n')
+      .find((block) => block.includes('event: persisted'));
+    const memberPersistedData = JSON.parse(memberPersistedLine!.split('data: ')[1]!) as {
+      proposalIds: string[];
+    };
+    assert.equal(memberPersistedData.proposalIds.length, 0);
+  });
+
+  it('passes TC-HITL-01..06 (approve, reject, idempotency, OCC, 24h TTL, Kill-Switch) & System Admin', async () => {
+    const { admin, pm, member, workspace, board, todoList, doneList } = await createFixture();
+
+    const makeProposal = (
+      actionType: AiActionType,
+      payloadJson: object,
+      extra: { targetSnapshotsJson?: object; expiresAt?: Date } = {},
+    ) =>
+      prisma.aiProposal.create({
+        data: {
+          boardId: board.id,
+          requestedBy: pm.user.id,
+          actionType,
+          status: AiProposalStatus.PENDING,
+          summary: `Test ${actionType}`,
+          payloadJson,
+          ...(extra.targetSnapshotsJson ? { targetSnapshotsJson: extra.targetSnapshotsJson } : {}),
+          expiresAt: extra.expiresAt ?? new Date(Date.now() + 24 * 60 * 60 * 1000),
+        },
+      });
+
+    const decide = (proposalId: string, token: string, body: object, idempotencyKey?: string) =>
+      fetch(`${baseUrl}/boards/${board.id}/ai/proposals/${proposalId}/decide`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${token}`,
+          'content-type': 'application/json',
+          ...(idempotencyKey ? { 'idempotency-key': idempotencyKey } : {}),
+        },
+        body: JSON.stringify(body),
+      });
+
+    // TC-HITL-01 + TC-HITL-03: Approve CREATE_CARD with editedPayload + Idempotency replay
+    const p1 = await makeProposal(AiActionType.CREATE_CARD, {
+      listId: todoList.id,
+      title: 'Original Title',
+    });
+    // Member blocked from approving
+    assert.equal((await decide(p1.id, member.token, { decision: 'APPROVE' })).status, 403);
+
+    const idemKey = `idem-${randomUUID()}`;
+    const approve1 = await decide(
+      p1.id,
+      pm.token,
+      { decision: 'APPROVE', editedPayload: { listId: todoList.id, title: 'Edited Title' } },
+      idemKey,
+    );
+    assert.equal(approve1.status, 200);
+    const approve1Json = (await approve1.json()) as {
+      data: { result: { card: { id: string; title: string } }; idempotentReplay: boolean };
+    };
+    assert.equal(approve1Json.data.result.card.title, 'Edited Title');
+    assert.equal(approve1Json.data.idempotentReplay, false);
+
+    // Retry with same Idempotency-Key -> cached result, no duplicate card
+    const replay = await decide(p1.id, pm.token, { decision: 'APPROVE' }, idemKey);
+    assert.equal(replay.status, 200);
+    const replayJson = (await replay.json()) as { data: { idempotentReplay: boolean } };
+    assert.equal(replayJson.data.idempotentReplay, true);
+    assert.equal(await prisma.card.count({ where: { boardId: board.id } }), 1);
+
+    const card1Id = approve1Json.data.result.card.id;
+
+    // Exercise remaining 6 actionTypes (BATCH, BREAKDOWN, RESCHEDULE, REASSIGN, LINK_DEPENDENCIES, MOVE_CARD)
+    const pBatch = await makeProposal(AiActionType.CREATE_CARDS_BATCH, {
+      cards: [{ listId: todoList.id, title: 'Blocker Card' }],
+    });
+    const batchRes = await decide(pBatch.id, pm.token, { decision: 'APPROVE' });
+    assert.equal(batchRes.status, 200);
+    const blockerId = (
+      (await batchRes.json()) as { data: { result: { cards: Array<{ id: string }> } } }
+    ).data.result.cards[0]!.id;
+
+    const pBreakdown = await makeProposal(AiActionType.BREAKDOWN_CARD_TASKS, {
+      cardId: card1Id,
+      tasks: ['Subtask A', 'Subtask B'],
+    });
+    assert.equal((await decide(pBreakdown.id, pm.token, { decision: 'APPROVE' })).status, 200);
+
+    const pResched = await makeProposal(AiActionType.RESCHEDULE_CARD, {
+      cardId: card1Id,
+      dueDate: new Date(Date.now() + 86400_000).toISOString(),
+    });
+    assert.equal((await decide(pResched.id, pm.token, { decision: 'APPROVE' })).status, 200);
+
+    const pReassign = await makeProposal(AiActionType.REASSIGN_CARD, {
+      cardId: card1Id,
+      assigneeIds: [member.user.id],
+    });
+    assert.equal((await decide(pReassign.id, pm.token, { decision: 'APPROVE' })).status, 200);
+
+    const pLink = await makeProposal(AiActionType.LINK_DEPENDENCIES, {
+      links: [{ cardId: card1Id, dependsOnCardId: blockerId }],
+    });
+    assert.equal((await decide(pLink.id, pm.token, { decision: 'APPROVE' })).status, 200);
+
+    // MOVE_CARD to DONE blocked while blocker is still TODO
+    const pMoveBlocked = await makeProposal(AiActionType.MOVE_CARD, {
+      cardId: card1Id,
+      targetListId: doneList.id,
+    });
+    assert.equal((await decide(pMoveBlocked.id, pm.token, { decision: 'APPROVE' })).status, 409);
+
+    // Complete blocker, then MOVE_CARD to DONE succeeds
+    await prisma.card.update({ where: { id: blockerId }, data: { listId: doneList.id } });
+    assert.equal((await decide(pMoveBlocked.id, pm.token, { decision: 'APPROVE' })).status, 200);
+
+    // TC-HITL-02: Reject
+    const pReject = await makeProposal(AiActionType.CREATE_CARD, {
+      listId: todoList.id,
+      title: 'Should Not Exist',
+    });
+    assert.equal((await decide(pReject.id, pm.token, { decision: 'REJECT' })).status, 200);
+    assert.equal(
+      await prisma.card.count({ where: { boardId: board.id, title: 'Should Not Exist' } }),
+      0,
+    );
+
+    // TC-HITL-04: Multi-Card OCC conflict
+    const pOcc = await makeProposal(
+      AiActionType.RESCHEDULE_CARD,
+      { cardId: card1Id, dueDate: null },
+      { targetSnapshotsJson: { [card1Id]: '2020-01-01T00:00:00.000Z' } },
+    );
+    const occRes = await decide(pOcc.id, pm.token, { decision: 'APPROVE' });
+    assert.equal(occRes.status, 409);
+
+    // TC-HITL-05: 24h TTL expired
+    const pExpired = await makeProposal(
+      AiActionType.CREATE_CARD,
+      { listId: todoList.id, title: 'Too Late' },
+      { expiresAt: new Date(Date.now() - 1000) },
+    );
+    const expRes = await decide(pExpired.id, pm.token, { decision: 'APPROVE' });
+    assert.equal(expRes.status, 410);
+    assert.equal(
+      (await prisma.aiProposal.findUniqueOrThrow({ where: { id: pExpired.id } })).status,
+      AiProposalStatus.EXPIRED,
+    );
+
+    // TC-HITL-06: System Admin Kill-Switch blocks AI & RAG
+    // Non-admin blocked
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/system-admin/ai/kill-switch`, {
+          headers: { authorization: `Bearer ${pm.token}` },
+        })
+      ).status,
+      403,
+    );
+    const ksOn = await fetch(`${baseUrl}/system-admin/ai/kill-switch`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${admin.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ isAiDisabled: true, maintenanceMessage: 'Emergency maintenance' }),
+    });
+    assert.equal(ksOn.status, 200);
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/boards/${board.id}/ai/chat`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${pm.token}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ question: 'blocked?' }),
+        })
+      ).status,
+      503,
+    );
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/boards/${board.id}/rag/query`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${pm.token}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ question: 'blocked?' }),
+        })
+      ).status,
+      503,
+    );
+
+    // Re-enable AI
+    const ksOff = await fetch(`${baseUrl}/system-admin/ai/kill-switch`, {
+      method: 'PATCH',
+      headers: { authorization: `Bearer ${admin.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ isAiDisabled: false }),
+    });
+    assert.equal(ksOff.status, 200);
+
+    // System Admin: Users list & Lock/Unlock + Workspaces list & Freeze/Unfreeze
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/system-admin/users/${admin.user.id}/status`, {
+          method: 'PATCH',
+          headers: { authorization: `Bearer ${admin.token}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ status: UserStatus.LOCKED }),
+        })
+      ).status,
+      400,
+    );
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/system-admin/users/${member.user.id}/status`, {
+          method: 'PATCH',
+          headers: { authorization: `Bearer ${admin.token}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ status: UserStatus.LOCKED }),
+        })
+      ).status,
+      200,
+    );
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/system-admin/workspaces/${workspace.id}/freeze`, {
+          method: 'PATCH',
+          headers: { authorization: `Bearer ${admin.token}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ isFrozen: true }),
+        })
+      ).status,
+      200,
+    );
+    assert.equal(
+      (await prisma.workspace.findUniqueOrThrow({ where: { id: workspace.id } })).isFrozen,
+      true,
+    );
+  });
+});

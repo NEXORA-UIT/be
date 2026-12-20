@@ -1,3 +1,148 @@
-import { Router } from 'express';
+import { SystemRole, UserStatus } from '@prisma/client';
+import {
+  Router,
+  type NextFunction,
+  type Request,
+  type RequestHandler,
+  type Response,
+} from 'express';
+import { z } from 'zod';
+import { AppError } from '../../../shared/errors/app.error.js';
+import { requireAuth } from '../../auth/middlewares/require-auth.middleware.js';
+import {
+  getAiKillSwitch,
+  listAdminUsers,
+  listAdminWorkspaces,
+  setAiKillSwitch,
+  updateAdminUserStatus,
+  updateWorkspaceFreeze,
+} from '../services/system-admin.service.js';
+
+const uuid = z.string().uuid();
+const pageSchema = z.coerce.number().int().min(1).default(1);
+const limitSchema = z.coerce.number().int().min(1).max(100).default(20);
+
+const killSwitchSchema = z.object({
+  isAiDisabled: z.boolean(),
+  maintenanceMessage: z.string().trim().max(500).nullable().optional(),
+});
+
+const userStatusSchema = z.object({
+  status: z.enum([UserStatus.ACTIVE, UserStatus.LOCKED]),
+});
+
+const freezeSchema = z.object({
+  isFrozen: z.boolean(),
+});
+
+export function requireSystemAdmin(request: Request, _response: Response, next: NextFunction) {
+  if (!request.user || request.user.systemRole !== SystemRole.SYSTEM_ADMIN) {
+    next(new AppError(403, 'FORBIDDEN', 'System Administrator access required'));
+    return;
+  }
+  next();
+}
+
+function paramUuid(request: Request, name: string): string {
+  const parsed = uuid.safeParse(request.params[name]);
+  if (!parsed.success) throw new AppError(400, 'VALIDATION_ERROR', `Invalid ${name}`);
+  return parsed.data;
+}
+
+const wrap =
+  (fn: (request: Request, response: Response) => Promise<void>): RequestHandler =>
+  (request, response, next) => {
+    fn(request, response).catch(next);
+  };
 
 export const systemAdminRouter = Router();
+systemAdminRouter.use(requireAuth, requireSystemAdmin);
+
+systemAdminRouter.get(
+  '/ai/kill-switch',
+  wrap(async (_request, response) => {
+    response.json({ success: true, data: await getAiKillSwitch() });
+  }),
+);
+
+const toggleKillSwitchHandler = wrap(async (request, response) => {
+  const parsed = killSwitchSchema.safeParse(request.body);
+  if (!parsed.success) {
+    throw new AppError(400, 'VALIDATION_ERROR', 'Invalid kill-switch payload');
+  }
+  const data = await setAiKillSwitch(request.auth.userId, parsed.data);
+  response.json({ success: true, data });
+});
+
+systemAdminRouter.post('/ai/kill-switch', toggleKillSwitchHandler);
+systemAdminRouter.patch('/ai/kill-switch', toggleKillSwitchHandler);
+
+systemAdminRouter.get(
+  '/users',
+  wrap(async (request, response) => {
+    const page = pageSchema.safeParse(request.query.page);
+    const limit = limitSchema.safeParse(request.query.limit);
+    if (!page.success || !limit.success) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Invalid pagination parameters');
+    }
+    const rawStatus =
+      typeof request.query.status === 'string' ? request.query.status.toUpperCase() : undefined;
+    const status =
+      rawStatus === UserStatus.ACTIVE || rawStatus === UserStatus.LOCKED ? rawStatus : undefined;
+    const q = typeof request.query.q === 'string' ? request.query.q : undefined;
+    response.json({
+      success: true,
+      data: await listAdminUsers({ q, status, page: page.data, limit: limit.data }),
+    });
+  }),
+);
+
+systemAdminRouter.patch(
+  '/users/:userId/status',
+  wrap(async (request, response) => {
+    const parsed = userStatusSchema.safeParse(request.body);
+    if (!parsed.success) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'status must be ACTIVE or LOCKED');
+    }
+    const data = await updateAdminUserStatus(
+      request.auth.userId,
+      paramUuid(request, 'userId'),
+      parsed.data.status,
+    );
+    response.json({ success: true, data });
+  }),
+);
+
+systemAdminRouter.get(
+  '/workspaces',
+  wrap(async (request, response) => {
+    const page = pageSchema.safeParse(request.query.page);
+    const limit = limitSchema.safeParse(request.query.limit);
+    if (!page.success || !limit.success) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Invalid pagination parameters');
+    }
+    const rawStatus =
+      typeof request.query.status === 'string' ? request.query.status.toUpperCase() : undefined;
+    const status =
+      rawStatus === 'ACTIVE' || rawStatus === 'FROZEN' || rawStatus === 'ARCHIVED'
+        ? rawStatus
+        : undefined;
+    const q = typeof request.query.q === 'string' ? request.query.q : undefined;
+    response.json({
+      success: true,
+      data: await listAdminWorkspaces({ q, status, page: page.data, limit: limit.data }),
+    });
+  }),
+);
+
+systemAdminRouter.patch(
+  '/workspaces/:id/freeze',
+  wrap(async (request, response) => {
+    const parsed = freezeSchema.safeParse(request.body);
+    if (!parsed.success) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'isFrozen must be a boolean');
+    }
+    const data = await updateWorkspaceFreeze(paramUuid(request, 'id'), parsed.data.isFrozen);
+    response.json({ success: true, data });
+  }),
+);
