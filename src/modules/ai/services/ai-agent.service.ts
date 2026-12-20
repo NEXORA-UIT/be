@@ -6,6 +6,7 @@ import { accessErrors } from '../../../shared/authorization/access.errors.js';
 import { AppError } from '../../../shared/errors/app.error.js';
 import { redactSecrets } from '../../knowledge-base/utils/secret-redaction.util.js';
 import { assertAiEnabled } from '../../system-admin/middlewares/ai-kill-switch.middleware.js';
+import { assertPromptSafe } from '../utils/prompt-firewall.util.js';
 
 const PROPOSAL_TTL_MS = 24 * 60 * 60 * 1000;
 const VALID_ACTION_TYPES = new Set<string>(Object.values(AiActionType));
@@ -117,6 +118,7 @@ export async function streamAgentChat(
   fetchImpl: typeof fetch = fetch,
 ) {
   const access = await requireActiveBoardAiAccess(userId, boardId);
+  await assertPromptSafe(input.question, 'user', fetchImpl);
   const canPropose = access.role === 'OWNER' || access.role === BoardRole.PM;
 
   const board = await prisma.board.findUnique({
@@ -257,10 +259,12 @@ export async function streamAgentChat(
       const toolCalls = Array.isArray(donePayload.tool_calls)
         ? (donePayload.tool_calls as Prisma.InputJsonValue)
         : Prisma.JsonNull;
-      const rawProposals =
-        canPropose && Array.isArray(donePayload.proposals)
-          ? (donePayload.proposals as UpstreamProposal[])
+      const upstreamProposals = Array.isArray(donePayload.proposed_actions)
+        ? donePayload.proposed_actions
+        : Array.isArray(donePayload.proposals)
+          ? donePayload.proposals
           : [];
+      const rawProposals = canPropose ? (upstreamProposals as UpstreamProposal[]) : [];
 
       const { assistantMessageId, proposalIds } = await prisma.$transaction(async (tx) => {
         await tx.aiMessage.create({

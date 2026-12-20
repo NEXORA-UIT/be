@@ -20,6 +20,7 @@ import {
   validateKnowledgeBaseFile,
 } from '../utils/document-file.util.js';
 import { redactSecrets } from '../utils/secret-redaction.util.js';
+import { assertPromptSafe } from '../../ai/utils/prompt-firewall.util.js';
 
 const RAG_HISTORY_CONVERSATION_TITLE = '__KB_RAG_HISTORY__';
 
@@ -364,6 +365,7 @@ export async function executeRagQuery(
   historyEntryId: string;
 }> {
   await requireActiveBoardReadAccess(userId, boardId);
+  await assertPromptSafe(input.question, 'rag');
 
   const aiResult: AiAnswerResult = await deps.aiClient.answerQuestion({
     boardId,
