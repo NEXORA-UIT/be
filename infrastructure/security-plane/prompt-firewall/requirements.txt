@@ -1,5 +1,5 @@
-fastapi>=0.111.0,<1.0.0
-uvicorn[standard]>=0.30.0,<1.0.0
-pydantic>=2.7.0,<3.0.0
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+pydantic==2.10.4
 # Optional heavy ML engine (enable with ENABLE_LLM_GUARD=true):
-# llm-guard>=0.3.15
+# llm-guard==0.3.15

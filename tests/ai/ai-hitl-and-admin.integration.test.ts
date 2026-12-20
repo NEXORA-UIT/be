@@ -18,6 +18,7 @@ import { issueTokens } from '../../src/modules/auth/services/token.service.js';
 import { createBoard } from '../../src/modules/boards/services/board.service.js';
 import { createWorkspace } from '../../src/modules/workspaces/services/workspace.service.js';
 import { scanOutputWithFirewall } from '../../src/modules/ai/utils/prompt-firewall.util.js';
+import { redactSecrets } from '../../src/modules/knowledge-base/utils/secret-redaction.util.js';
 
 describe('WS-4 AI/HITL (be#12) & WS-5 System Admin + TC-HITL-01..06 (be#13)', () => {
   const userIds: string[] = [];
@@ -727,10 +728,18 @@ describe('WS-4 AI/HITL (be#12) & WS-5 System Admin + TC-HITL-01..06 (be#13)', ()
     assert.ok(overviewJson.data.tokens.activeGithubConnections >= 1);
     assert.ok(overviewJson.data.tokens.activeOAuthAccounts >= 1);
 
-    // 3. SYSTEM_ADMIN panic-revoke clears active tokens transactionally
+    // 3. SYSTEM_ADMIN panic-revoke requires { confirm: 'REVOKE_ALL' }
+    const revokeNoConfirm = await fetch(`${baseUrl}/system-admin/security/panic-revoke`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${admin.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(revokeNoConfirm.status, 400);
+
     const revokeRes = await fetch(`${baseUrl}/system-admin/security/panic-revoke`, {
       method: 'POST',
-      headers: { authorization: `Bearer ${admin.token}` },
+      headers: { authorization: `Bearer ${admin.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ confirm: 'REVOKE_ALL' }),
     });
     assert.equal(revokeRes.status, 200);
     const revokeJson = (await revokeRes.json()) as {
@@ -748,11 +757,38 @@ describe('WS-4 AI/HITL (be#12) & WS-5 System Admin + TC-HITL-01..06 (be#13)', ()
       0,
     );
     assert.equal(
+      await prisma.gitHubConnection.count({
+        where: { boardId: board.id, webhookStatus: 'REVOKED' },
+      }),
+      1,
+    );
+    assert.equal(
       await prisma.oAuthAccount.count({
         where: { userId: member.user.id, accessTokenEncrypted: { not: null } },
       }),
       0,
     );
+
+    // 3b. Expanded redactSecrets covers PEM, JWT, conn strings, AWS key, and canary token
+    const prevCanary = process.env.NEXORA_CANARY_TOKEN;
+    try {
+      process.env.NEXORA_CANARY_TOKEN = 'CANARY_SECRET_999';
+      assert.equal(
+        redactSecrets('-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----'),
+        '[REDACTED]',
+      );
+      assert.equal(
+        redactSecrets('eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature_part_123'),
+        '[REDACTED]',
+      );
+      assert.equal(redactSecrets('postgresql://user:pass@localhost:5432/db'), '[REDACTED]');
+      assert.equal(redactSecrets('redis://:secret@localhost:6379/0'), '[REDACTED]');
+      assert.equal(redactSecrets('AKIAIOSFODNN7EXAMPLE'), '[REDACTED]');
+      assert.equal(redactSecrets('leak CANARY_SECRET_999 end'), 'leak [REDACTED] end');
+    } finally {
+      if (prevCanary === undefined) delete process.env.NEXORA_CANARY_TOKEN;
+      else process.env.NEXORA_CANARY_TOKEN = prevCanary;
+    }
 
     // 4. scanOutputWithFirewall: fail-open when unset, redacts when configured
     const prevFirewallUrl = process.env.PROMPT_FIREWALL_URL;

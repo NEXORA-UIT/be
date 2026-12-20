@@ -10,12 +10,13 @@ Provides:
 """
 
 import base64
+import hmac
 import os
 import re
 from threading import Lock
 from typing import Literal, Optional
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
 app = FastAPI(
@@ -26,7 +27,11 @@ app = FastAPI(
 
 # Optional llm-guard integration when installed and explicitly enabled.
 ENABLE_LLM_GUARD = os.getenv("ENABLE_LLM_GUARD", "false").lower() == "true"
-DEFAULT_CANARY_TOKEN = os.getenv("NEXORA_CANARY_TOKEN", "NEXORA_CANARY_7F9A2C")
+DEFAULT_CANARY_TOKEN = os.getenv("NEXORA_CANARY_TOKEN", "").strip()
+FIREWALL_API_KEY = os.getenv("PROMPT_FIREWALL_API_KEY", "").strip()
+
+_ZERO_WIDTH_RE = re.compile(r"[\u200B-\u200F\u202A-\u202E\uFEFF]")
+_UNTRUSTED_CLOSE_RE = re.compile(r"</untrusted_context>", re.IGNORECASE)
 
 _llm_guard_input_scanner = None
 if ENABLE_LLM_GUARD:
@@ -36,6 +41,15 @@ if ENABLE_LLM_GUARD:
         _llm_guard_input_scanner = PromptInjection()
     except Exception:
         _llm_guard_input_scanner = None
+
+
+def verify_api_key(x_firewall_key: Optional[str] = Header(default=None, alias="X-Firewall-Key")) -> None:
+    expected = os.getenv("PROMPT_FIREWALL_API_KEY", FIREWALL_API_KEY).strip()
+    if not expected:
+        return
+    if not x_firewall_key or not hmac.compare_digest(x_firewall_key, expected):
+        raise HTTPException(status_code=401, detail="Invalid or missing X-Firewall-Key")
+
 
 # ---------------------------------------------------------------------------
 # SOC Metrics (thread-safe in-memory counters)
@@ -127,7 +141,7 @@ DLP_RULES: list[tuple[str, re.Pattern[str], str]] = [
     (
         "pem_private_key",
         re.compile(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+            r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----(?:[^-]+|-(?!----END ))*-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----"
         ),
         "[REDACTED_PRIVATE_KEY]",
     ),
@@ -147,6 +161,21 @@ DLP_RULES: list[tuple[str, re.Pattern[str], str]] = [
         "[REDACTED_GOOGLE_API_KEY]",
     ),
     (
+        "aws_access_key",
+        re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+        "[REDACTED_AWS_KEY]",
+    ),
+    (
+        "postgres_uri",
+        re.compile(r"\bpostgres(?:ql)?://[^\s'\"`<>]+", re.IGNORECASE),
+        "[REDACTED_DB_URI]",
+    ),
+    (
+        "redis_uri",
+        re.compile(r"\bredis(?:s)?://[^\s'\"`<>]+", re.IGNORECASE),
+        "[REDACTED_REDIS_URI]",
+    ),
+    (
         "openai_or_llm_key",
         re.compile(r"\bsk-[A-Za-z0-9\-_]{16,}\b"),
         "[REDACTED_API_KEY]",
@@ -163,9 +192,10 @@ DLP_RULES: list[tuple[str, re.Pattern[str], str]] = [
 # Schemas
 # ---------------------------------------------------------------------------
 class InputScanRequest(BaseModel):
-    text: str = Field(..., description="Raw user prompt or retrieved RAG chunk.")
+    text: str = Field(..., max_length=32768, description="Raw user prompt or retrieved RAG chunk.")
     source: str = Field(
         default="user",
+        max_length=64,
         description="Origin label: 'user', 'pdf', 'rag', 'jira', 'github', etc.",
     )
     wrap_context: bool = Field(
@@ -183,10 +213,11 @@ class InputScanResponse(BaseModel):
 
 
 class OutputScanRequest(BaseModel):
-    text: str = Field(..., description="LLM response text to inspect and redact.")
+    text: str = Field(..., max_length=32768, description="LLM response text to inspect and redact.")
     canary_token: Optional[str] = Field(
         default=None,
-        description="Optional per-request canary token (falls back to NEXORA_CANARY_TOKEN).",
+        max_length=256,
+        description="Optional per-request canary token (falls back to NEXORA_CANARY_TOKEN env if set).",
     )
 
 
@@ -210,15 +241,16 @@ def _scan_base64_payloads(text: str) -> list[str]:
             continue
         if not decoded or len(decoded) < 8:
             continue
+        normalized_decoded = _ZERO_WIDTH_RE.sub("", decoded)
         for rule_name, _, pattern in INJECTION_RULES:
-            if pattern.search(decoded):
+            if pattern.search(normalized_decoded):
                 hits.append(f"base64:{rule_name}")
     return hits
 
 
 def _spotlight(text: str, source: str) -> str:
     safe_source = re.sub(r"[^a-zA-Z0-9_\-]", "_", source)[:32]
-    sanitized = text.replace("</untrusted_context>", "[/untrusted_context]")
+    sanitized = _UNTRUSTED_CLOSE_RE.sub("[/untrusted_context]", text)
     return f'<untrusted_context source="{safe_source}">\n{sanitized}\n</untrusted_context>'
 
 
@@ -234,7 +266,7 @@ def health() -> dict[str, str]:
     }
 
 
-@app.get("/v1/metrics")
+@app.get("/v1/metrics", dependencies=[Depends(verify_api_key)])
 def metrics() -> dict[str, int | str]:
     with _metrics_lock:
         snapshot = dict(_metrics)
@@ -242,21 +274,24 @@ def metrics() -> dict[str, int | str]:
     return snapshot
 
 
-@app.post("/v1/scan/input", response_model=InputScanResponse)
+@app.post("/v1/scan/input", response_model=InputScanResponse, dependencies=[Depends(verify_api_key)])
 def scan_input(payload: InputScanRequest) -> InputScanResponse:
-    text = payload.text or ""
+    raw_text = payload.text or ""
+    normalized_text = _ZERO_WIDTH_RE.sub("", raw_text)
     findings: list[str] = []
     risk_score = 0.0
     engine = "deterministic"
 
     # 1. Deterministic EN + VI + structural rules
+    # Check zero-width obfuscation on raw text; other rules on normalized text.
     for rule_name, weight, pattern in INJECTION_RULES:
-        if pattern.search(text):
+        target = raw_text if rule_name == "zero_width_obfuscation" else normalized_text
+        if pattern.search(target):
             findings.append(rule_name)
             risk_score = max(risk_score, weight)
 
     # 2. Hidden Base64-encoded injection payloads
-    b64_hits = _scan_base64_payloads(text)
+    b64_hits = _scan_base64_payloads(normalized_text)
     if b64_hits:
         findings.extend(b64_hits)
         risk_score = max(risk_score, 0.90)
@@ -265,7 +300,7 @@ def scan_input(payload: InputScanRequest) -> InputScanResponse:
     if _llm_guard_input_scanner is not None:
         engine = "llm-guard+deterministic"
         try:
-            _, is_valid, lg_score = _llm_guard_input_scanner.scan(text)
+            _, is_valid, lg_score = _llm_guard_input_scanner.scan(normalized_text)
             if not is_valid:
                 findings.append("llm_guard:prompt_injection")
                 risk_score = max(risk_score, float(lg_score))
@@ -282,7 +317,7 @@ def scan_input(payload: InputScanRequest) -> InputScanResponse:
         action = "ALLOW"
 
     should_wrap = payload.wrap_context or payload.source.lower() != "user" or action == "TAINTED"
-    spotlighted = _spotlight(text, payload.source) if should_wrap else text
+    spotlighted = _spotlight(raw_text, payload.source) if should_wrap else raw_text
 
     with _metrics_lock:
         _metrics["total_input_scans"] += 1
@@ -300,7 +335,7 @@ def scan_input(payload: InputScanRequest) -> InputScanResponse:
     )
 
 
-@app.post("/v1/scan/output", response_model=OutputScanResponse)
+@app.post("/v1/scan/output", response_model=OutputScanResponse, dependencies=[Depends(verify_api_key)])
 def scan_output(payload: OutputScanRequest) -> OutputScanResponse:
     redacted = payload.text or ""
     redactions: dict[str, int] = {}
@@ -311,7 +346,7 @@ def scan_output(payload: OutputScanRequest) -> OutputScanResponse:
         if count > 0:
             redactions[rule_name] = count
 
-    canary = (payload.canary_token or DEFAULT_CANARY_TOKEN).strip()
+    canary = (payload.canary_token or os.getenv("NEXORA_CANARY_TOKEN", DEFAULT_CANARY_TOKEN)).strip()
     if canary and canary in redacted:
         count = redacted.count(canary)
         redacted = redacted.replace(canary, "[REDACTED_CANARY_TOKEN]")

@@ -37,6 +37,27 @@ const freezeSchema = z.object({
   isFrozen: z.boolean(),
 });
 
+const panicRevokeSchema = z.object({
+  confirm: z.literal('REVOKE_ALL'),
+  revokeSessions: z.boolean().optional(),
+});
+
+const PANIC_REVOKE_WINDOW_MS = 60_000;
+const PANIC_REVOKE_MAX_REQUESTS = 5;
+const panicRevokeRateMap = new Map<string, number[]>();
+
+function enforcePanicRevokeRateLimit(adminUserId: string): void {
+  const now = Date.now();
+  const timestamps = (panicRevokeRateMap.get(adminUserId) ?? []).filter(
+    (ts) => now - ts < PANIC_REVOKE_WINDOW_MS,
+  );
+  if (timestamps.length >= PANIC_REVOKE_MAX_REQUESTS) {
+    throw new AppError(429, 'RATE_LIMIT_EXCEEDED', 'Too many panic-revoke requests');
+  }
+  timestamps.push(now);
+  panicRevokeRateMap.set(adminUserId, timestamps);
+}
+
 export function requireSystemAdmin(request: Request, _response: Response, next: NextFunction) {
   if (!request.user || request.user.systemRole !== SystemRole.SYSTEM_ADMIN) {
     next(new AppError(403, 'FORBIDDEN', 'System Administrator access required'));
@@ -158,7 +179,17 @@ systemAdminRouter.get(
 
 systemAdminRouter.post(
   '/security/panic-revoke',
-  wrap(async (_request, response) => {
-    response.json({ success: true, data: await panicRevokeAllTokens() });
+  wrap(async (request, response) => {
+    enforcePanicRevokeRateLimit(request.auth.userId);
+    const parsed = panicRevokeSchema.safeParse(request.body);
+    if (!parsed.success) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Confirmation body { confirm: "REVOKE_ALL" } is required');
+    }
+    response.json({
+      success: true,
+      data: await panicRevokeAllTokens(request.auth.userId, {
+        revokeSessions: parsed.data.revokeSessions,
+      }),
+    });
   }),
 );

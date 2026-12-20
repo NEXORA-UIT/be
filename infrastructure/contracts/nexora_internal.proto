@@ -118,9 +118,18 @@ message ListGitHubReposRequest {
 
 message GitHubRepo {
   string id = 1;
-  string full_name = 2;
-  string default_branch = 3;
-  bool is_private = 4;
+  string board_id = 2;
+  string repo_owner = 3;
+  string repo_name = 4;
+  string repo_full_name = 5;
+  string default_branch = 6;
+  optional string webhook_url = 7;
+  string webhook_status = 8;
+  string auth_mode = 9;
+  bool has_token = 10;
+  optional string last_synced_at = 11;
+  string created_at = 12;
+  string updated_at = 13;
 }
 
 message ListGitHubReposResponse {
@@ -130,7 +139,7 @@ message ListGitHubReposResponse {
 
 message GetGitHubTreeRequest {
   string board_id = 1;
-  string repo = 2;
+  string connection_id = 2;
   string ref = 3;
   string path = 4;
 }
@@ -139,46 +148,57 @@ message GitHubTreeEntry {
   string path = 1;
   string type = 2;
   int64 size = 3;
+  string sha = 4;
 }
 
 message GetGitHubTreeResponse {
-  string repo = 1;
+  string repo_full_name = 1;
   string ref = 2;
   repeated GitHubTreeEntry entries = 3;
 }
 
 message GetGitHubFileRequest {
   string board_id = 1;
-  string repo = 2;
+  string connection_id = 2;
   string ref = 3;
   string path = 4;
 }
 
 message GetGitHubFileResponse {
-  string repo = 1;
+  string repo_full_name = 1;
   string path = 2;
   string ref = 3;
   string content = 4;
   int64 size = 5;
+  string sha = 6;
 }
 
 message GetGitHubActivityRequest {
   string board_id = 1;
-  string repo = 2;
-  int32 limit = 3;
+  string card_id = 2;
+  optional string connection_id = 3;
+  int32 limit = 4;
 }
 
 message GitHubActivityItem {
   string id = 1;
-  string type = 2;
-  string title = 3;
-  string author = 4;
-  string url = 5;
-  string created_at = 6;
+  optional string card_id = 2;
+  string connection_id = 3;
+  optional string repo_full_name = 4;
+  string activity_type = 5;
+  string external_id = 6;
+  string identifier = 7;
+  string title = 8;
+  optional string author_name = 9;
+  optional string author_avatar_url = 10;
+  optional string branch_name = 11;
+  optional string pr_state = 12;
+  string url = 13;
+  string occurred_at = 14;
 }
 
 message GetGitHubActivityResponse {
-  string repo = 1;
+  string board_id = 1;
   repeated GitHubActivityItem items = 2;
 }
 

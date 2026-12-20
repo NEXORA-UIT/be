@@ -377,15 +377,24 @@ export async function executeRagQuery(
 
   const firewallScan = await scanOutputWithFirewall(aiResult.answer ?? '');
   const redactedAnswer = redactSecrets(firewallScan.redactedText);
-  const citations: RagCitationDto[] = (aiResult.citations ?? []).map((c) => ({
-    chunkId: c.chunk_id,
-    documentId: c.document_id,
-    fileName: c.file_name,
-    pageNumber: c.page_number ?? null,
-    startOffset: c.start_offset ?? null,
-    endOffset: c.end_offset ?? null,
-    snippet: c.snippet ? redactSecrets(c.snippet) : null,
-  }));
+  const citations: RagCitationDto[] = await Promise.all(
+    (aiResult.citations ?? []).map(async (c) => {
+      let snippet: string | null = null;
+      if (c.snippet) {
+        const snippetScan = await scanOutputWithFirewall(c.snippet);
+        snippet = redactSecrets(snippetScan.redactedText);
+      }
+      return {
+        chunkId: c.chunk_id,
+        documentId: c.document_id,
+        fileName: c.file_name,
+        pageNumber: c.page_number ?? null,
+        startOffset: c.start_offset ?? null,
+        endOffset: c.end_offset ?? null,
+        snippet,
+      };
+    }),
+  );
 
   const historyEntryId = await saveRagHistoryEntry(userId, boardId, {
     question: input.question,

@@ -13,7 +13,7 @@ Fork-First Zero-Trust Credential Vault & AI Security Plane for Nexora.
 ## 2. Quick Start
 
 ```powershell
-cd d:\.Learn\SWE\nexora\security-plane
+cd backend/infrastructure/security-plane
 Copy-Item .env.example .env
 # Edit .env with your own keys (never commit .env)
 docker compose -f docker-compose.security.yaml up -d --build

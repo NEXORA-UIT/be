@@ -290,22 +290,58 @@ export async function getSecurityOverview(fetchImpl: typeof fetch = fetch) {
   };
 }
 
-export async function panicRevokeAllTokens() {
-  const [githubResult, oauthResult] = await prisma.$transaction([
-    prisma.gitHubConnection.updateMany({
+export async function panicRevokeAllTokens(
+  actorUserId: string,
+  options: { revokeSessions?: boolean } = {},
+) {
+  const now = new Date();
+  const { githubCount, oauthCount, revokedSessions } = await prisma.$transaction(async (tx) => {
+    const githubResult = await tx.gitHubConnection.updateMany({
+      where: {
+        OR: [
+          { accessTokenEncrypted: { not: null } },
+          { webhookSecret: { not: null } },
+          { webhookStatus: { not: 'REVOKED' } },
+        ],
+      },
+      data: {
+        accessTokenEncrypted: null,
+        webhookSecret: null,
+        webhookStatus: 'REVOKED',
+      },
+    });
+    const oauthResult = await tx.oAuthAccount.updateMany({
       where: { accessTokenEncrypted: { not: null } },
       data: { accessTokenEncrypted: null },
-    }),
-    prisma.oAuthAccount.updateMany({
-      where: { accessTokenEncrypted: { not: null } },
-      data: { accessTokenEncrypted: null },
-    }),
-  ]);
+    });
+    let sessionCount = 0;
+    if (options.revokeSessions) {
+      const sessionResult = await tx.refreshToken.updateMany({
+        where: { revokedAt: null },
+        data: { revokedAt: now },
+      });
+      sessionCount = sessionResult.count;
+    }
+    return {
+      githubCount: githubResult.count,
+      oauthCount: oauthResult.count,
+      revokedSessions: sessionCount,
+    };
+  });
+
+  console.warn('[security] panic-revoke executed', {
+    actorUserId,
+    revokedGithubTokens: githubCount,
+    revokedOAuthTokens: oauthCount,
+    revokedSessions,
+    revokedAt: now.toISOString(),
+  });
 
   return {
-    revokedGithubTokens: githubResult.count,
-    revokedOAuthTokens: oauthResult.count,
-    revokedAt: new Date().toISOString(),
+    revokedGithubTokens: githubCount,
+    revokedOAuthTokens: oauthCount,
+    revokedSessions,
+    revokedAt: now.toISOString(),
   };
 }
 

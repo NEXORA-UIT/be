@@ -6,6 +6,15 @@ type FirewallScanResponse = {
   findings?: string[];
 };
 
+function buildFirewallHeaders(): Record<string, string> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const apiKey = process.env.PROMPT_FIREWALL_API_KEY?.trim();
+  if (apiKey) {
+    headers['X-Firewall-Key'] = apiKey;
+  }
+  return headers;
+}
+
 /**
  * Optional Zero-Trust Prompt Firewall hook (sidecar: NEXORA-UIT/nexora-prompt-firewall).
  * - Disabled (no-op) when `PROMPT_FIREWALL_URL` is unset so standard dev/CI flows are unaffected.
@@ -26,7 +35,7 @@ export async function assertPromptSafe(
   try {
     res = await fetchImpl(`${normalizedUrl}/v1/scan/input`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: buildFirewallHeaders(),
       body: JSON.stringify({ text, source }),
       signal: AbortSignal.timeout(3_000),
     });
@@ -99,20 +108,37 @@ export async function scanOutputWithFirewall(
   const baseUrl = process.env.PROMPT_FIREWALL_URL?.trim();
   if (!baseUrl || !text) return fallback;
 
+  const failClosed = process.env.PROMPT_FIREWALL_FAIL_CLOSED?.toLowerCase() === 'true';
   const normalizedUrl = baseUrl.replace(/\/+$/, '');
   let res: globalThis.Response;
   try {
     res = await fetchImpl(`${normalizedUrl}/v1/scan/output`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: buildFirewallHeaders(),
       body: JSON.stringify({ text }),
       signal: AbortSignal.timeout(3_000),
     });
   } catch {
+    if (failClosed) {
+      throw new AppError(
+        503,
+        'SECURITY_FIREWALL_UNAVAILABLE',
+        'Prompt security firewall is currently unreachable',
+      );
+    }
     return fallback;
   }
 
-  if (!res.ok) return fallback;
+  if (!res.ok) {
+    if (failClosed) {
+      throw new AppError(
+        503,
+        'SECURITY_FIREWALL_UNAVAILABLE',
+        `Prompt security firewall returned HTTP ${res.status}`,
+      );
+    }
+    return fallback;
+  }
 
   let data: FirewallOutputScanResponse;
   try {

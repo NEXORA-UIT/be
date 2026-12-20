@@ -245,16 +245,19 @@ export async function streamAgentChat(
           parsedFrame = redactSecrets(frame.data);
         }
 
+        if (frame.event === 'done') {
+          donePayload =
+            isJson && parsedFrame && typeof parsedFrame === 'object'
+              ? (parsedFrame as Record<string, unknown>)
+              : { answer: accumulatedDelta };
+          continue;
+        }
+
         writeSse(response, frame.event, parsedFrame);
 
         if (frame.event === 'delta' && isJson && parsedFrame && typeof parsedFrame === 'object') {
           const text = (parsedFrame as { text?: unknown }).text;
           if (typeof text === 'string') accumulatedDelta += text;
-        } else if (frame.event === 'done') {
-          donePayload =
-            isJson && parsedFrame && typeof parsedFrame === 'object'
-              ? (parsedFrame as Record<string, unknown>)
-              : { answer: accumulatedDelta };
         } else if (frame.event === 'error') {
           hadError = true;
         }
@@ -265,7 +268,19 @@ export async function streamAgentChat(
       const rawAnswerText =
         typeof donePayload.answer === 'string' ? donePayload.answer : accumulatedDelta;
       const firewallScan = await scanOutputWithFirewall(rawAnswerText, fetchImpl);
+      if (firewallScan.alertTriggered || firewallScan.canaryLeaked) {
+        console.warn('[security] prompt-firewall output alert', {
+          boardId,
+          userId,
+          alertTriggered: firewallScan.alertTriggered,
+          canaryLeaked: firewallScan.canaryLeaked,
+        });
+      }
       const answerText = redactSecrets(firewallScan.redactedText);
+      writeSse(response, 'done', {
+        ...donePayload,
+        answer: answerText,
+      });
       const citations = Array.isArray(donePayload.citations)
         ? (donePayload.citations as Prisma.InputJsonValue)
         : Prisma.JsonNull;

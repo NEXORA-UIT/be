@@ -19,9 +19,6 @@ export async function getVaultHealth(fetchImpl: typeof fetch = fetch): Promise<V
     try {
       const response = await fetchImpl(`${normalizedUrl}/api/status`, {
         method: 'GET',
-        headers: {
-          Authorization: `Bearer ${infisicalToken}`,
-        },
         signal: AbortSignal.timeout(3_000),
       });
       if (response.ok) {
@@ -38,7 +35,7 @@ export async function getVaultHealth(fetchImpl: typeof fetch = fetch): Promise<V
     const localHealthy = hasValidLocalEncryptionKey();
     return {
       provider: 'infisical',
-      healthy: localHealthy ? false : false,
+      healthy: localHealthy,
       configured: true,
     };
   }
@@ -54,6 +51,10 @@ export async function getVaultHealth(fetchImpl: typeof fetch = fetch): Promise<V
 function hasValidLocalEncryptionKey(): boolean {
   const key = process.env.OAUTH_TOKEN_ENCRYPTION_KEY?.trim();
   if (!key) return false;
-  // Standard 32-byte key in hex (64 chars) or base64 (>= 43 chars)
-  return /^[0-9a-fA-F]{64}$/.test(key) || key.length >= 32;
+  const lower = key.toLowerCase();
+  if (lower.includes('replace-with-') || lower.includes('changeme') || /^0+$/.test(key)) {
+    return false;
+  }
+  // Standard 32-byte key in hex (64 hex chars)
+  return /^[0-9a-fA-F]{64}$/.test(key);
 }
