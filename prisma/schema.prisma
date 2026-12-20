@@ -240,8 +240,10 @@ model Board {
   description   String?
   coverColor    String?
   coverUrl      String?
-  archivedAt    DateTime?         @db.Timestamptz(3)
-  createdAt     DateTime          @default(now()) @db.Timestamptz(3)
+  archivedAt       DateTime?         @db.Timestamptz(3)
+  playbookTemplate String?
+  playbookMarkdown String?           @db.Text
+  createdAt        DateTime          @default(now()) @db.Timestamptz(3)
   updatedAt     DateTime          @updatedAt @db.Timestamptz(3)
   workspace     Workspace         @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   memberships   BoardMembership[]
@@ -266,6 +268,7 @@ model BoardMembership {
   role                  BoardRole             @default(MEMBER)
   appointedBy           String?               @db.Uuid
   appointmentProvenance AppointmentProvenance @default(UNKNOWN)
+  functionalRole        String?
   specialty             String?
   skills                String[]              @default([])
   maxActiveCards        Int                   @default(5)

@@ -16,6 +16,7 @@ import {
   decideProposalSchema,
   listBoardProposals,
 } from '../services/ai-proposal.service.js';
+import { generateSrsSprintPlan } from '../../boards/services/board-playbook.service.js';
 
 const uuid = z.string().uuid();
 const createConvSchema = z.object({ title: z.string().trim().max(200).optional() }).strict();
@@ -120,6 +121,35 @@ aiRouter.post(
       parsed.data,
       response,
     );
+  }),
+);
+
+const srsPlanSchema = z.object({
+  documentId: uuid.optional(),
+  srsText: z.string().max(20_000).optional(),
+  goal: z.string().max(500).optional(),
+  targetListId: uuid.optional(),
+});
+
+aiRouter.post(
+  '/boards/:boardId/ai/srs-plan',
+  requireAuth,
+  requireAiEnabled,
+  wrap(async (request, response) => {
+    const parsed = srsPlanSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      throw new AppError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message ?? 'Invalid SRS plan payload',
+      );
+    }
+    const data = await generateSrsSprintPlan(
+      request.auth.userId,
+      paramUuid(request, 'boardId'),
+      parsed.data,
+    );
+    response.status(201).json({ success: true, data });
   }),
 );
 
