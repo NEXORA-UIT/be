@@ -669,20 +669,38 @@ model SystemSetting {
 }
 
 model SecurityIncident {
-  id           String   @id @default(uuid()) @db.Uuid
-  userId       String?  @db.Uuid
-  workspaceId  String?  @db.Uuid
-  boardId      String?  @db.Uuid
-  incidentType String
-  severity     String
-  actionTaken  String
-  summary      String
-  isSynthetic  Boolean  @default(false)
-  createdAt    DateTime @default(now()) @db.Timestamptz(3)
+  id               String    @id @default(uuid()) @db.Uuid
+  userId           String?   @db.Uuid
+  workspaceId      String?   @db.Uuid
+  boardId          String?   @db.Uuid
+  incidentType     String
+  severity         String
+  actionTaken      String
+  summary          String
+  promptHash       String?   @db.VarChar(64)
+  bypassApprovedAt DateTime? @db.Timestamptz(3)
+  bypassExpiresAt  DateTime? @db.Timestamptz(3)
+  bypassApprovedBy String?   @db.Uuid
+  isSynthetic      Boolean   @default(false)
+  createdAt        DateTime  @default(now()) @db.Timestamptz(3)
 
   @@index([createdAt])
   @@index([incidentType, createdAt])
   @@index([userId])
+  @@index([userId, promptHash, bypassExpiresAt])
+}
+
+model SystemAuditLog {
+  id          String   @id @default(uuid()) @db.Uuid
+  actorUserId String   @db.Uuid
+  action      String
+  targetType  String
+  targetId    String
+  metadata    Json?
+  createdAt   DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([targetType, targetId, createdAt])
+  @@index([actorUserId, createdAt])
 }
 
 model WorkspaceLlmConfig {

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { prisma } from '../../../infrastructure/database/prisma.js';
 
 export type SecurityIncidentType =
@@ -8,7 +9,7 @@ export type SecurityIncidentType =
 
 export type SecurityIncidentSeverity = 'MEDIUM' | 'HIGH' | 'CRITICAL';
 
-export type SecurityIncidentAction = 'BLOCKED' | 'REDACTED' | 'REVOKED';
+export type SecurityIncidentAction = 'BLOCKED' | 'REDACTED' | 'REVOKED' | 'BYPASS_APPROVED';
 
 export interface RecordSecurityIncidentInput {
   userId?: string | null;
@@ -18,7 +19,28 @@ export interface RecordSecurityIncidentInput {
   severity: SecurityIncidentSeverity;
   actionTaken: SecurityIncidentAction;
   summary: string;
+  promptHash?: string | null;
   isSynthetic?: boolean;
+}
+
+export function hashPrompt(text: string): string {
+  return createHash('sha256').update(text.trim()).digest('hex');
+}
+
+export async function hasActiveBypass(userId: string, promptHash: string): Promise<boolean> {
+  try {
+    const existing = await prisma.securityIncident.findFirst({
+      where: {
+        userId,
+        promptHash,
+        bypassExpiresAt: { gt: new Date() },
+      },
+      select: { id: true },
+    });
+    return Boolean(existing);
+  } catch {
+    return false;
+  }
 }
 
 const SECRET_PATTERNS: RegExp[] = [
@@ -58,6 +80,7 @@ export async function recordSecurityIncident(input: RecordSecurityIncidentInput)
         severity: input.severity,
         actionTaken: input.actionTaken,
         summary: sanitizeIncidentSummary(input.summary),
+        promptHash: input.promptHash ?? null,
         isSynthetic: Boolean(input.isSynthetic),
       },
     });

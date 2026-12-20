@@ -5,7 +5,11 @@ import { requireBoardAccess } from '../../../shared/authorization/access.service
 import { AppError } from '../../../shared/errors/app.error.js';
 import { assertPromptSafe } from '../../ai/utils/prompt-firewall.util.js';
 import { assertAiEnabled } from '../../system-admin/middlewares/ai-kill-switch.middleware.js';
-import { recordSecurityIncident } from '../../system-admin/services/security-incident.service.js';
+import {
+  hasActiveBypass,
+  hashPrompt,
+  recordSecurityIncident,
+} from '../../system-admin/services/security-incident.service.js';
 
 export const PLAYBOOK_TEMPLATES = [
   'SOFTWARE_SCRUM',
@@ -348,22 +352,35 @@ export async function generateSrsSprintPlan(
   const textToScan = [dto.goal?.trim(), combinedText].filter(Boolean).join('\n');
   const localMatch = detectLocalPromptInjection(textToScan);
   if (localMatch) {
-    await recordSecurityIncident({
+    const promptHash = hashPrompt(textToScan);
+    if (!(await hasActiveBypass(userId, promptHash))) {
+      await recordSecurityIncident({
+        userId,
+        workspaceId: board.workspaceId,
+        boardId: board.id,
+        incidentType: 'PROMPT_INJECTION',
+        severity: 'HIGH',
+        actionTaken: 'BLOCKED',
+        summary: `Prompt injection blocked in SRS planner: "${localMatch}"`,
+        promptHash,
+      });
+      throw new AppError(
+        400,
+        'PROMPT_INJECTION_BLOCKED',
+        'Input was blocked by Nexora Prompt Security Firewall.',
+      );
+    }
+    console.info('[security] SRS planner bypass approved', {
       userId,
-      workspaceId: board.workspaceId,
       boardId: board.id,
-      incidentType: 'PROMPT_INJECTION',
-      severity: 'HIGH',
-      actionTaken: 'BLOCKED',
-      summary: `Prompt injection blocked in SRS planner: "${localMatch}"`,
+      promptHash,
     });
-    throw new AppError(
-      400,
-      'PROMPT_INJECTION_BLOCKED',
-      'Input was blocked by Nexora Prompt Security Firewall.',
-    );
   }
-  await assertPromptSafe(textToScan, 'user');
+  await assertPromptSafe(textToScan, 'user', fetch, {
+    userId,
+    workspaceId: board.workspaceId,
+    boardId: board.id,
+  });
 
   // 5. Resolve target list
   const targetList =

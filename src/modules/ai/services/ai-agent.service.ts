@@ -136,7 +136,7 @@ export async function streamAgentChat(
   fetchImpl: typeof fetch = fetch,
 ) {
   const access = await requireActiveBoardAiAccess(userId, boardId);
-  await assertPromptSafe(input.question, 'user', fetchImpl);
+  await assertPromptSafe(input.question, 'user', fetchImpl, { userId, boardId });
   const canPropose = access.role === 'OWNER' || access.role === BoardRole.PM;
 
   const board = await prisma.board.findUnique({

@@ -422,6 +422,10 @@ export async function listSecurityIncidents(params: {
       severity: row.severity,
       actionTaken: row.actionTaken,
       summary: row.summary,
+      promptHash: row.promptHash,
+      bypassApprovedAt: row.bypassApprovedAt ? row.bypassApprovedAt.toISOString() : null,
+      bypassExpiresAt: row.bypassExpiresAt ? row.bypassExpiresAt.toISOString() : null,
+      bypassApprovedBy: row.bypassApprovedBy,
       isSynthetic: row.isSynthetic,
       createdAt: row.createdAt.toISOString(),
     })),
@@ -500,6 +504,113 @@ export async function getAiUsageSummary() {
   ]);
 
   return { last24h, last7d };
+}
+
+export async function approveSecurityIncidentBypass(
+  adminUserId: string,
+  incidentId: string,
+  input: { ttlMinutes?: number; note?: string },
+) {
+  const existing = await prisma.securityIncident.findUnique({
+    where: { id: incidentId },
+    select: { id: true, userId: true, promptHash: true },
+  });
+  if (!existing) throw accessErrors.notFound('SecurityIncident');
+
+  const ttlMinutes = input.ttlMinutes ?? 15;
+  const now = new Date();
+  const bypassExpiresAt = new Date(now.getTime() + ttlMinutes * 60_000);
+
+  const updated = await prisma.$transaction(async (tx) => {
+    const incident = await tx.securityIncident.update({
+      where: { id: incidentId },
+      data: {
+        bypassApprovedAt: now,
+        bypassExpiresAt,
+        bypassApprovedBy: adminUserId,
+        actionTaken: 'BYPASS_APPROVED',
+      },
+    });
+    await tx.systemAuditLog.create({
+      data: {
+        actorUserId: adminUserId,
+        action: 'SECURITY_INCIDENT_BYPASS_APPROVED',
+        targetType: 'SECURITY_INCIDENT',
+        targetId: incidentId,
+        metadata: {
+          userId: existing.userId,
+          ttlMinutes,
+          ...(input.note ? { note: input.note } : {}),
+        },
+      },
+    });
+    return incident;
+  });
+
+  return {
+    id: updated.id,
+    userId: updated.userId,
+    workspaceId: updated.workspaceId,
+    boardId: updated.boardId,
+    incidentType: updated.incidentType,
+    severity: updated.severity,
+    actionTaken: updated.actionTaken,
+    summary: updated.summary,
+    promptHash: updated.promptHash,
+    bypassApprovedAt: updated.bypassApprovedAt ? updated.bypassApprovedAt.toISOString() : null,
+    bypassExpiresAt: updated.bypassExpiresAt ? updated.bypassExpiresAt.toISOString() : null,
+    bypassApprovedBy: updated.bypassApprovedBy,
+    isSynthetic: updated.isSynthetic,
+    createdAt: updated.createdAt.toISOString(),
+  };
+}
+
+export async function revokeSecurityIncidentBypass(adminUserId: string, incidentId: string) {
+  const existing = await prisma.securityIncident.findUnique({
+    where: { id: incidentId },
+    select: { id: true, userId: true },
+  });
+  if (!existing) throw accessErrors.notFound('SecurityIncident');
+
+  const now = new Date();
+  const updated = await prisma.$transaction(async (tx) => {
+    const incident = await tx.securityIncident.update({
+      where: { id: incidentId },
+      data: {
+        bypassExpiresAt: now,
+        actionTaken: 'BLOCKED',
+      },
+    });
+    await tx.systemAuditLog.create({
+      data: {
+        actorUserId: adminUserId,
+        action: 'SECURITY_INCIDENT_BYPASS_REVOKED',
+        targetType: 'SECURITY_INCIDENT',
+        targetId: incidentId,
+        metadata: {
+          userId: existing.userId,
+        },
+      },
+    });
+    return incident;
+  });
+
+  return {
+    id: updated.id,
+    userId: updated.userId,
+    workspaceId: updated.workspaceId,
+    boardId: updated.boardId,
+    incidentType: updated.incidentType,
+    severity: updated.severity,
+    actionTaken: updated.actionTaken,
+    summary: updated.summary,
+    promptHash: updated.promptHash,
+    bypassApprovedAt: updated.bypassApprovedAt ? updated.bypassApprovedAt.toISOString() : null,
+    bypassExpiresAt: updated.bypassExpiresAt ? updated.bypassExpiresAt.toISOString() : null,
+    bypassApprovedBy: updated.bypassApprovedBy,
+    isSynthetic: updated.isSynthetic,
+    createdAt: updated.createdAt.toISOString(),
+  };
 }
 
 export { SystemRole };

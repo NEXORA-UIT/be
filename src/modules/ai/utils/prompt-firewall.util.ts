@@ -1,5 +1,15 @@
 import { AppError } from '../../../shared/errors/app.error.js';
-import { recordSecurityIncident } from '../../system-admin/services/security-incident.service.js';
+import {
+  hasActiveBypass,
+  hashPrompt,
+  recordSecurityIncident,
+} from '../../system-admin/services/security-incident.service.js';
+
+export type PromptFirewallContext = {
+  userId?: string | null;
+  workspaceId?: string | null;
+  boardId?: string | null;
+};
 
 type FirewallScanResponse = {
   risk_score?: number;
@@ -25,6 +35,7 @@ export async function assertPromptSafe(
   text: string,
   source: 'user' | 'rag' = 'user',
   fetchImpl: typeof fetch = fetch,
+  context?: PromptFirewallContext,
 ): Promise<void> {
   const baseUrl = process.env.PROMPT_FIREWALL_URL?.trim();
   if (!baseUrl) return;
@@ -77,14 +88,29 @@ export async function assertPromptSafe(
   }
 
   if (data.action === 'BLOCK') {
+    const promptHash = hashPrompt(text);
+    if (context?.userId && (await hasActiveBypass(context.userId, promptHash))) {
+      console.info('[security] prompt firewall bypass approved', {
+        userId: context.userId,
+        boardId: context.boardId ?? null,
+        source,
+        promptHash,
+      });
+      return;
+    }
+
     const findingsText = (data.findings ?? []).slice(0, 5).join(', ');
-    void recordSecurityIncident({
+    await recordSecurityIncident({
+      userId: context?.userId ?? null,
+      workspaceId: context?.workspaceId ?? null,
+      boardId: context?.boardId ?? null,
       incidentType: 'PROMPT_INJECTION',
       severity: 'HIGH',
       actionTaken: 'BLOCKED',
       summary: findingsText
         ? `Prompt injection blocked (${source}): ${findingsText}`
         : `Prompt injection blocked (${source})`,
+      promptHash,
     });
     throw new AppError(
       400,

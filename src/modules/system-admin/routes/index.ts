@@ -10,6 +10,7 @@ import { z } from 'zod';
 import { AppError } from '../../../shared/errors/app.error.js';
 import { requireAuth } from '../../auth/middlewares/require-auth.middleware.js';
 import {
+  approveSecurityIncidentBypass,
   getAiKillSwitch,
   getAiUsageSummary,
   getSecurityOverview,
@@ -17,6 +18,7 @@ import {
   listAdminWorkspaces,
   listSecurityIncidents,
   panicRevokeAllTokens,
+  revokeSecurityIncidentBypass,
   setAiKillSwitch,
   updateAdminUserStatus,
   updateWorkspaceFreeze,
@@ -42,6 +44,11 @@ const freezeSchema = z.object({
 const panicRevokeSchema = z.object({
   confirm: z.literal('REVOKE_ALL'),
   revokeSessions: z.boolean().optional(),
+});
+
+const approveBypassSchema = z.object({
+  ttlMinutes: z.number().int().min(1).max(60).default(15),
+  note: z.string().trim().max(300).optional(),
 });
 
 const PANIC_REVOKE_WINDOW_MS = 60_000;
@@ -224,6 +231,28 @@ systemAdminRouter.get(
         includeSynthetic,
       }),
     });
+  }),
+);
+
+systemAdminRouter.post(
+  '/security/incidents/:incidentId/approve-bypass',
+  wrap(async (request, response) => {
+    const incidentId = paramUuid(request, 'incidentId');
+    const parsed = approveBypassSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Invalid bypass approval payload');
+    }
+    const data = await approveSecurityIncidentBypass(request.auth.userId, incidentId, parsed.data);
+    response.json({ success: true, data });
+  }),
+);
+
+systemAdminRouter.post(
+  '/security/incidents/:incidentId/revoke-bypass',
+  wrap(async (request, response) => {
+    const incidentId = paramUuid(request, 'incidentId');
+    const data = await revokeSecurityIncidentBypass(request.auth.userId, incidentId);
+    response.json({ success: true, data });
   }),
 );
 
