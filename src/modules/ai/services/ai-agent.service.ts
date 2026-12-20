@@ -113,6 +113,10 @@ type UpstreamProposal = {
   actionType?: string;
   action_type?: string;
   summary?: string;
+  reason?: string;
+  rationale?: string;
+  assignmentWarning?: string;
+  assignment_warning?: string;
   payload?: Record<string, unknown>;
   payloadJson?: Record<string, unknown>;
   targetSnapshots?: unknown;
@@ -272,6 +276,7 @@ export async function streamAgentChat(
     }
 
     if (donePayload && !hadError && !abortController.signal.aborted) {
+      writeSse(response, 'status', { message: 'Verifying response safety...' });
       const rawAnswerText =
         typeof donePayload.answer === 'string' ? donePayload.answer : accumulatedDelta;
       const firewallScan = await scanOutputWithFirewall(rawAnswerText, fetchImpl);
@@ -300,6 +305,9 @@ export async function streamAgentChat(
         try {
           return redactJsonValue(JSON.parse(scan.redactedText)) as T;
         } catch {
+          if (scan.alertTriggered || scan.canaryLeaked) {
+            return (Array.isArray(field) ? [] : null) as T;
+          }
           return redactJsonValue(field) as T;
         }
       };
@@ -310,6 +318,20 @@ export async function streamAgentChat(
       const scannedToolCalls = Array.isArray(donePayload.tool_calls)
         ? await scanJsonField(donePayload.tool_calls)
         : undefined;
+      const scannedReferencedCards = Array.isArray(donePayload.referenced_cards)
+        ? await scanJsonField(donePayload.referenced_cards)
+        : Array.isArray(donePayload.referencedCards)
+          ? await scanJsonField(donePayload.referencedCards)
+          : undefined;
+      const scannedExecutionSteps = Array.isArray(donePayload.execution_steps)
+        ? await scanJsonField(donePayload.execution_steps)
+        : Array.isArray(donePayload.executionSteps)
+          ? await scanJsonField(donePayload.executionSteps)
+          : undefined;
+      const messageStatus =
+        typeof donePayload.status === 'string' && donePayload.status.trim()
+          ? donePayload.status.trim()
+          : undefined;
       const rawUpstreamProposals = Array.isArray(donePayload.proposed_actions)
         ? donePayload.proposed_actions
         : Array.isArray(donePayload.proposals)
@@ -382,6 +404,12 @@ export async function streamAgentChat(
       const toolCalls = Array.isArray(scannedToolCalls)
         ? (scannedToolCalls as Prisma.InputJsonValue)
         : Prisma.JsonNull;
+      const referencedCards = Array.isArray(scannedReferencedCards)
+        ? (scannedReferencedCards as Prisma.InputJsonValue)
+        : Prisma.JsonNull;
+      const executionSteps = Array.isArray(scannedExecutionSteps)
+        ? (scannedExecutionSteps as Prisma.InputJsonValue)
+        : Prisma.JsonNull;
       const upstreamProposals = scannedProposals ?? [];
       const rawProposals = canPropose ? (upstreamProposals as UpstreamProposal[]) : [];
 
@@ -409,6 +437,9 @@ export async function streamAgentChat(
               content: answerText,
               citations,
               toolCalls,
+              referencedCards,
+              status: messageStatus ?? null,
+              executionSteps,
             },
           });
           const createdProposalIds: string[] = [];
@@ -417,14 +448,35 @@ export async function streamAgentChat(
             if (!VALID_ACTION_TYPES.has(typeCandidate)) continue;
             const payload = p.payloadJson ?? p.payload ?? {};
             const snapshots = p.targetSnapshotsJson ?? p.targetSnapshots ?? null;
+            const rawReason =
+              p.reason ??
+              p.rationale ??
+              (typeof payload.reason === 'string'
+                ? payload.reason
+                : typeof payload.rationale === 'string'
+                  ? payload.rationale
+                  : undefined);
+            const rawAssignmentWarning =
+              p.assignmentWarning ??
+              p.assignment_warning ??
+              (typeof payload.assignmentWarning === 'string'
+                ? payload.assignmentWarning
+                : typeof payload.assignment_warning === 'string'
+                  ? payload.assignment_warning
+                  : undefined);
             const created = await tx.aiProposal.create({
               data: {
                 boardId,
                 conversationId: targetConversationId,
+                messageId: assistantMsg.id,
                 requestedBy: userId,
                 actionType: typeCandidate as AiActionType,
                 status: AiProposalStatus.PENDING,
                 summary: redactSecrets(p.summary ?? `AI proposed ${typeCandidate}`).slice(0, 500),
+                ...(rawReason ? { reason: redactSecrets(rawReason).slice(0, 1000) } : {}),
+                ...(rawAssignmentWarning
+                  ? { assignmentWarning: redactSecrets(rawAssignmentWarning).slice(0, 1000) }
+                  : {}),
                 payloadJson: payload as Prisma.InputJsonValue,
                 ...(snapshots ? { targetSnapshotsJson: snapshots as Prisma.InputJsonValue } : {}),
                 expiresAt: new Date(Date.now() + PROPOSAL_TTL_MS),

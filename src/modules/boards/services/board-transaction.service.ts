@@ -12,6 +12,7 @@ export async function runBoardTransaction<T>(
     try {
       return await prisma.$transaction(operation, {
         isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+        timeout: 15_000,
       });
     } catch (error) {
       const canRetry =

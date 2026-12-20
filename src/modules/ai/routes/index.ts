@@ -14,6 +14,7 @@ import {
 import {
   decideProposal,
   decideProposalSchema,
+  getBoardProposal,
   listBoardProposals,
 } from '../services/ai-proposal.service.js';
 import { generateSrsSprintPlan } from '../../boards/services/board-playbook.service.js';
@@ -163,9 +164,53 @@ aiRouter.get(
       rawStatus && Object.values(AiProposalStatus).includes(rawStatus as AiProposalStatus)
         ? (rawStatus as AiProposalStatus)
         : undefined;
+    const rawConversationId =
+      typeof request.query.conversationId === 'string' ? request.query.conversationId : undefined;
+    const conversationId =
+      rawConversationId && uuid.safeParse(rawConversationId).success
+        ? rawConversationId
+        : undefined;
+    const rawLimit =
+      typeof request.query.limit === 'string' ? Number.parseInt(request.query.limit, 10) : undefined;
+    const limit =
+      rawLimit !== undefined && Number.isFinite(rawLimit)
+        ? Math.max(1, Math.min(rawLimit, 100))
+        : undefined;
+    const rawOffset =
+      typeof request.query.offset === 'string'
+        ? Number.parseInt(request.query.offset, 10)
+        : undefined;
+    const offset =
+      rawOffset !== undefined && Number.isFinite(rawOffset) ? Math.max(0, rawOffset) : undefined;
+    const cursor =
+      typeof request.query.cursor === 'string' && uuid.safeParse(request.query.cursor).success
+        ? request.query.cursor
+        : undefined;
+
     response.json({
       success: true,
-      data: await listBoardProposals(request.auth.userId, paramUuid(request, 'boardId'), status),
+      data: await listBoardProposals(request.auth.userId, paramUuid(request, 'boardId'), {
+        status,
+        conversationId,
+        limit,
+        offset,
+        cursor,
+      }),
+    });
+  }),
+);
+
+aiRouter.get(
+  '/boards/:boardId/ai/proposals/:proposalId',
+  requireAuth,
+  wrap(async (request, response) => {
+    response.json({
+      success: true,
+      data: await getBoardProposal(
+        request.auth.userId,
+        paramUuid(request, 'boardId'),
+        paramUuid(request, 'proposalId'),
+      ),
     });
   }),
 );

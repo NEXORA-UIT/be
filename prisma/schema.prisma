@@ -615,10 +615,14 @@ model AiMessage {
   conversationId String         @db.Uuid
   role           AiMessageRole
   content        String         @db.Text
-  citations      Json?          @db.JsonB
-  toolCalls      Json?          @db.JsonB
-  createdAt      DateTime       @default(now()) @db.Timestamptz(3)
-  conversation   AiConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  citations       Json?          @db.JsonB
+  toolCalls       Json?          @db.JsonB
+  referencedCards Json?          @db.JsonB
+  status          String?
+  executionSteps  Json?          @db.JsonB
+  createdAt       DateTime       @default(now()) @db.Timestamptz(3)
+  conversation    AiConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  proposals       AiProposal[]
 
   @@index([conversationId, createdAt])
 }
@@ -627,11 +631,14 @@ model AiProposal {
   id                  String           @id @default(uuid()) @db.Uuid
   boardId             String           @db.Uuid
   conversationId      String?          @db.Uuid
+  messageId           String?          @db.Uuid
   requestedBy         String           @db.Uuid
   decidedBy           String?          @db.Uuid
   actionType        AiActionType
   status              AiProposalStatus @default(PENDING)
   summary             String
+  reason              String?
+  assignmentWarning   String?
   payloadJson         Json             @db.JsonB
   editedPayload       Json?            @db.JsonB
   targetSnapshotsJson Json?            @db.JsonB
@@ -643,11 +650,13 @@ model AiProposal {
   updatedAt           DateTime         @updatedAt @db.Timestamptz(3)
   board               Board            @relation(fields: [boardId], references: [id], onDelete: Cascade)
   conversation        AiConversation?  @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+  message             AiMessage?       @relation(fields: [messageId], references: [id], onDelete: SetNull)
   requester           User             @relation("AiProposalRequester", fields: [requestedBy], references: [id], onDelete: Restrict)
   decider             User?            @relation("AiProposalDecider", fields: [decidedBy], references: [id], onDelete: SetNull)
 
   @@index([boardId, status, createdAt])
   @@index([conversationId])
+  @@index([messageId])
 }
 
 model SystemSetting {

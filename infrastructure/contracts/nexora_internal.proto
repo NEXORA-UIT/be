@@ -2,6 +2,10 @@ syntax = "proto3";
 
 package nexora.internal.v1;
 
+// NOTE: Field tags in all messages in this contract are FROZEN for wire compatibility.
+// Never renumber or reuse existing field tags; append new fields with the next unused tag
+// and mark removed fields as `reserved`.
+
 // ---------------------------------------------------------------------------
 // BoardContextService
 // Matches backend/src/modules/ai/routes/internal-board.routes.ts
@@ -116,6 +120,7 @@ message ListGitHubReposRequest {
   string board_id = 1;
 }
 
+// Field tags frozen (next available tag: 15). Do not renumber or insert before existing tags.
 message GitHubRepo {
   string id = 1;
   string board_id = 2;

@@ -11,7 +11,7 @@ export const errorMiddleware: ErrorRequestHandler = (error: unknown, _request, r
   let status = 500;
   let code: string = ERROR_CODE.internal;
   let message = 'Đã xảy ra lỗi hệ thống';
-  let details: unknown[] = [];
+  let details: unknown[] | Record<string, unknown> = [];
 
   if (error instanceof AppError) {
     status = error.status;
