@@ -35,4 +35,4 @@ USER node
 
 EXPOSE 3000
 
-CMD ["sh", "-c", "echo 'CREATE EXTENSION IF NOT EXISTS vector;' | npx prisma db execute --stdin --schema=prisma/schema.prisma && npx prisma migrate deploy && (if [ \"$SEED_DEMO\" = \"true\" ]; then npx tsx scripts/seed-demo.ts; fi) && exec node dist/server.js"]
+CMD ["sh", "-c", "echo 'CREATE EXTENSION IF NOT EXISTS vector;' | ./node_modules/.bin/prisma db execute --stdin --schema=prisma/schema.prisma && ./node_modules/.bin/prisma migrate deploy && (if [ \"$SEED_DEMO\" = \"true\" ]; then ./node_modules/.bin/tsx scripts/seed-demo.ts; fi) && exec node dist/server.js"]
