@@ -89,9 +89,14 @@ export async function assertPromptSafe(
 
   if (data.action === 'BLOCK') {
     const promptHash = hashPrompt(text);
-    if (context?.userId && (await hasActiveBypass(context.userId, promptHash))) {
+    const bypassScope = {
+      ...(context?.workspaceId !== undefined ? { workspaceId: context.workspaceId } : {}),
+      ...(context?.boardId !== undefined ? { boardId: context.boardId } : {}),
+    };
+    if (context?.userId && (await hasActiveBypass(context.userId, promptHash, bypassScope))) {
       console.info('[security] prompt firewall bypass approved', {
         userId: context.userId,
+        workspaceId: context.workspaceId ?? null,
         boardId: context.boardId ?? null,
         source,
         promptHash,

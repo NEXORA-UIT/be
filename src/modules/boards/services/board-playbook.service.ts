@@ -1,8 +1,13 @@
-import { AiActionType, AiMessageRole, AiProposalStatus, BoardRole, CardPriority, WorkspaceRole } from '@prisma/client';
+import { AiActionType, AiMessageRole, AiProposalStatus, CardPriority } from '@prisma/client';
 import { prisma } from '../../../infrastructure/database/prisma.js';
 import { accessErrors } from '../../../shared/authorization/access.errors.js';
-import { requireBoardAccess } from '../../../shared/authorization/access.service.js';
+import {
+  requireBoardAccess,
+  requireBoardWriteAccess,
+} from '../../../shared/authorization/access.service.js';
 import { AppError } from '../../../shared/errors/app.error.js';
+import { PROPOSAL_TTL_MS } from '../../ai/services/ai-agent.service.js';
+import { broadcastAiProposalUpdated } from '../../ai/services/ai-proposal.service.js';
 import { assertPromptSafe } from '../../ai/utils/prompt-firewall.util.js';
 import { assertAiEnabled } from '../../system-admin/middlewares/ai-kill-switch.middleware.js';
 import {
@@ -10,6 +15,9 @@ import {
   hashPrompt,
   recordSecurityIncident,
 } from '../../system-admin/services/security-incident.service.js';
+import { FUNCTIONAL_ROLES, type FunctionalRole } from '../dto/board.schema.js';
+
+export { FUNCTIONAL_ROLES, type FunctionalRole };
 
 export const PLAYBOOK_TEMPLATES = [
   'SOFTWARE_SCRUM',
@@ -19,18 +27,6 @@ export const PLAYBOOK_TEMPLATES = [
 ] as const;
 
 export type PlaybookTemplate = (typeof PLAYBOOK_TEMPLATES)[number];
-
-export const FUNCTIONAL_ROLES = [
-  'PM',
-  'BA',
-  'BE_DEV',
-  'FE_DEV',
-  'QA_TESTER',
-  'DEVOPS',
-  'DESIGNER',
-] as const;
-
-export type FunctionalRole = (typeof FUNCTIONAL_ROLES)[number];
 
 export const PLAYBOOK_PRESETS: Record<Exclude<PlaybookTemplate, 'CUSTOM'>, { label: string; description: string; markdown: string }> = {
   SOFTWARE_SCRUM: {
@@ -124,32 +120,6 @@ function detectLocalPromptInjection(text: string): string | null {
   return null;
 }
 
-async function requireBoardPmOrOwner(userId: string, boardId: string) {
-  const board = await prisma.board.findUnique({
-    where: { id: boardId },
-    select: { id: true, workspaceId: true, archivedAt: true },
-  });
-  if (!board) throw accessErrors.notFound('Board');
-
-  const [wsMembership, boardMembership] = await Promise.all([
-    prisma.workspaceMembership.findFirst({
-      where: { workspaceId: board.workspaceId, userId, endedAt: null },
-      select: { role: true },
-    }),
-    prisma.boardMembership.findUnique({
-      where: { boardId_userId: { boardId, userId } },
-      select: { role: true },
-    }),
-  ]);
-
-  const isOwner = wsMembership?.role === WorkspaceRole.OWNER;
-  const isPm = boardMembership?.role === BoardRole.PM;
-  if (!isOwner && !isPm) {
-    throw accessErrors.forbidden();
-  }
-  return board;
-}
-
 export async function getBoardPlaybook(userId: string, boardId: string) {
   await requireBoardAccess(userId, boardId);
   const board = await prisma.board.findUnique({
@@ -177,7 +147,7 @@ export async function updateBoardPlaybook(
   boardId: string,
   dto: { playbookTemplate?: PlaybookTemplate | null; playbookMarkdown?: string | null },
 ) {
-  await requireBoardPmOrOwner(userId, boardId);
+  await requireBoardWriteAccess(userId, boardId);
   const updated = await prisma.board.update({
     where: { id: boardId },
     data: {
@@ -207,7 +177,7 @@ export async function updateBoardMemberProfile(
   targetUserId: string,
   dto: { functionalRole?: FunctionalRole | null; skills?: string[] },
 ) {
-  await requireBoardPmOrOwner(userId, boardId);
+  await requireBoardWriteAccess(userId, boardId);
   const existing = await prisma.boardMembership.findUnique({
     where: { boardId_userId: { boardId, userId: targetUserId } },
     select: { id: true },
@@ -296,8 +266,8 @@ export async function generateSrsSprintPlan(
   // 1. Global AI Kill-Switch (503)
   await assertAiEnabled();
 
-  // 2. Access check
-  await requireBoardAccess(userId, boardId);
+  // 2. RBAC & board lifecycle check (OWNER/PM only, rejects archived/frozen)
+  await requireBoardWriteAccess(userId, boardId);
 
   const board = await prisma.board.findUnique({
     where: { id: boardId },
@@ -353,7 +323,7 @@ export async function generateSrsSprintPlan(
   const localMatch = detectLocalPromptInjection(textToScan);
   if (localMatch) {
     const promptHash = hashPrompt(textToScan);
-    if (!(await hasActiveBypass(userId, promptHash))) {
+    if (!(await hasActiveBypass(userId, promptHash, { workspaceId: board.workspaceId, boardId: board.id }))) {
       await recordSecurityIncident({
         userId,
         workspaceId: board.workspaceId,
@@ -396,75 +366,96 @@ export async function generateSrsSprintPlan(
   const pickMemberForRole = (role: FunctionalRole | null) => {
     if (role) {
       const exact = board.memberships.find((m) => m.functionalRole === role);
-      if (exact) return exact;
+      if (exact) return { member: exact, isFallback: false };
     }
-    return board.memberships[0] ?? null;
+    const fallback = board.memberships[0] ?? null;
+    return { member: fallback, isFallback: Boolean(fallback && role) };
   };
 
-  const conversation = await prisma.aiConversation.create({
-    data: {
-      boardId: board.id,
-      userId,
-      title: `SRS Plan${sourceDocTitle ? `: ${sourceDocTitle}` : ''}`.slice(0, 180),
-    },
-  });
+  const expiresAt = new Date(Date.now() + PROPOSAL_TTL_MS);
 
-  await prisma.aiMessage.create({
-    data: {
-      conversationId: conversation.id,
-      role: AiMessageRole.USER,
-      content: [
-        dto.goal ? `Goal: ${dto.goal}` : '',
-        sourceDocTitle ? `Document: ${sourceDocTitle}` : '',
-        combinedText.slice(0, 4000),
-      ]
-        .filter(Boolean)
-        .join('\n\n'),
-    },
-  });
-
-  const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-  const createdProposals = [];
-
-  for (const task of tasks) {
-    const matchedMember = pickMemberForRole(task.role);
-    const assigneeIds = matchedMember ? [matchedMember.userId] : [];
-    const payload = {
-      listId: targetList.id,
-      title: task.title,
-      description: task.description,
-      priority: task.priority,
-      suggestedAssigneeIds: assigneeIds,
-      assigneeIds,
-    };
-    const roleLabel = task.role ?? matchedMember?.functionalRole ?? 'UNASSIGNED';
-    const proposal = await prisma.aiProposal.create({
+  const { conversation, createdProposals } = await prisma.$transaction(async (tx) => {
+    const conv = await tx.aiConversation.create({
       data: {
         boardId: board.id,
-        conversationId: conversation.id,
-        requestedBy: userId,
-        actionType: AiActionType.CREATE_CARD,
-        status: AiProposalStatus.PENDING,
-        summary: `Create card "${task.title}" [${roleLabel}]`,
-        payloadJson: payload,
-        expiresAt,
+        userId,
+        title: `SRS Plan${sourceDocTitle ? `: ${sourceDocTitle}` : ''}`.slice(0, 180),
       },
     });
-    createdProposals.push({
-      ...proposal,
-      suggestedRole: task.role,
-      suggestedAssigneeName: matchedMember?.user.fullName ?? null,
-      targetListName: targetList.name,
-    });
-  }
 
-  await prisma.aiMessage.create({
-    data: {
-      conversationId: conversation.id,
-      role: AiMessageRole.ASSISTANT,
-      content: `Generated ${createdProposals.length} HITL sprint proposal(s) for review in "${targetList.name}"${board.playbookTemplate ? ` using ${board.playbookTemplate} playbook` : ''}.`,
-    },
+    await tx.aiMessage.create({
+      data: {
+        conversationId: conv.id,
+        role: AiMessageRole.USER,
+        content: [
+          dto.goal ? `Goal: ${dto.goal}` : '',
+          sourceDocTitle ? `Document: ${sourceDocTitle}` : '',
+          combinedText.slice(0, 4000),
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
+      },
+    });
+
+    const assistantMsg = await tx.aiMessage.create({
+      data: {
+        conversationId: conv.id,
+        role: AiMessageRole.ASSISTANT,
+        content: `Generated ${tasks.length} HITL sprint proposal(s) for review in "${targetList.name}"${board.playbookTemplate ? ` using ${board.playbookTemplate} playbook` : ''}.`,
+      },
+    });
+
+    const proposals = [];
+    for (const task of tasks) {
+      const { member: matchedMember, isFallback } = pickMemberForRole(task.role);
+      const assigneeIds = matchedMember ? [matchedMember.userId] : [];
+      const assignmentWarning = isFallback
+        ? `No board member with functionalRole "${task.role}" found; assigned fallback member ${matchedMember?.user.fullName ?? matchedMember?.user.email ?? 'default'}.`
+        : null;
+      const payload = {
+        listId: targetList.id,
+        title: task.title,
+        description: task.description,
+        priority: task.priority,
+        suggestedAssigneeIds: assigneeIds,
+        assigneeIds,
+      };
+      const roleLabel = task.role ?? matchedMember?.functionalRole ?? 'UNASSIGNED';
+      const proposal = await tx.aiProposal.create({
+        data: {
+          boardId: board.id,
+          conversationId: conv.id,
+          messageId: assistantMsg.id,
+          requestedBy: userId,
+          actionType: AiActionType.CREATE_CARD,
+          status: AiProposalStatus.PENDING,
+          summary: `Create card "${task.title}" [${roleLabel}]`,
+          ...(assignmentWarning ? { assignmentWarning } : {}),
+          payloadJson: payload,
+          expiresAt,
+        },
+      });
+      proposals.push({
+        ...proposal,
+        suggestedRole: task.role,
+        suggestedAssigneeName: matchedMember?.user.fullName ?? null,
+        targetListName: targetList.name,
+      });
+    }
+
+    return { conversation: conv, createdProposals: proposals };
   });
+
+  await Promise.all(
+    createdProposals.map((proposal) =>
+      broadcastAiProposalUpdated(board.id, userId, {
+        proposalId: proposal.id,
+        status: proposal.status,
+        actionType: proposal.actionType,
+        conversationId: conversation.id,
+      }),
+    ),
+  );
 
   return {
     conversationId: conversation.id,

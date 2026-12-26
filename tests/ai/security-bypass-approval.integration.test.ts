@@ -176,4 +176,111 @@ test('SOC False-Positive Bypass Approval lifecycle (live Postgres)', async (t) =
       return e.status === 400 && e.code === 'PROMPT_INJECTION_BLOCKED';
     },
   );
+
+  // 6. Reject approve-bypass on non-bypassable incident types (CANARY_LEAK, OUTPUT_DLP) & missing promptHash
+  const [canaryIncident, dlpIncident, noHashIncident] = await Promise.all([
+    prisma.securityIncident.create({
+      data: {
+        userId: regularUser.id,
+        incidentType: 'CANARY_LEAK',
+        severity: 'CRITICAL',
+        actionTaken: 'REDACTED',
+        summary: 'Canary token leaked',
+        promptHash: prompt1Hash,
+      },
+    }),
+    prisma.securityIncident.create({
+      data: {
+        userId: regularUser.id,
+        incidentType: 'OUTPUT_DLP',
+        severity: 'HIGH',
+        actionTaken: 'REDACTED',
+        summary: 'Secret redacted in output',
+        promptHash: prompt1Hash,
+      },
+    }),
+    prisma.securityIncident.create({
+      data: {
+        userId: regularUser.id,
+        incidentType: 'PROMPT_INJECTION',
+        severity: 'HIGH',
+        actionTaken: 'BLOCKED',
+        summary: 'Legacy incident without promptHash',
+        promptHash: null,
+      },
+    }),
+  ]);
+
+  for (const blockedIncident of [canaryIncident, dlpIncident, noHashIncident]) {
+    const res = await fetch(
+      `${baseUrl}/api/v1/system-admin/security/incidents/${blockedIncident.id}/approve-bypass`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ ttlMinutes: 10 }),
+      },
+    );
+    assert.equal(
+      res.status,
+      400,
+      `Expected 400 rejecting approve-bypass for ${blockedIncident.incidentType} (promptHash=${blockedIncident.promptHash})`,
+    );
+  }
+
+  // 7. Reject invalid incidentType / severity filters on GET /system-admin/security/incidents
+  const invalidTypeRes = await fetch(
+    `${baseUrl}/api/v1/system-admin/security/incidents?incidentType=NOT_A_TYPE`,
+    { headers: { Authorization: `Bearer ${adminToken}` } },
+  );
+  assert.equal(invalidTypeRes.status, 400);
+
+  const invalidSeverityRes = await fetch(
+    `${baseUrl}/api/v1/system-admin/security/incidents?severity=SUPER_SEVERE`,
+    { headers: { Authorization: `Bearer ${adminToken}` } },
+  );
+  assert.equal(invalidSeverityRes.status, 400);
+
+  // 8. GET /system-admin/audit-logs returns recorded audit entries with actor details & validates actorId
+  const auditLogsRes = await fetch(
+    `${baseUrl}/api/v1/system-admin/audit-logs?actorId=${adminUser.id}&action=SECURITY_INCIDENT_BYPASS`,
+    { headers: { Authorization: `Bearer ${adminToken}` } },
+  );
+  assert.equal(auditLogsRes.status, 200);
+  const auditLogsBody = (await auditLogsRes.json()) as {
+    success: boolean;
+    data: {
+      items: Array<{
+        id: string;
+        actorId: string;
+        actor: { id: string; email: string; fullName: string } | null;
+        action: string;
+        targetType: string;
+        targetId: string;
+        details: unknown;
+        createdAt: string;
+      }>;
+      total: number;
+      page: number;
+      limit: number;
+    };
+  };
+  assert.equal(auditLogsBody.success, true);
+  assert.ok(auditLogsBody.data.total >= 2);
+  assert.ok(
+    auditLogsBody.data.items.some(
+      (item) =>
+        item.action === 'SECURITY_INCIDENT_BYPASS_APPROVED' &&
+        item.actorId === adminUser.id &&
+        item.actor?.email === adminUser.email,
+    ),
+  );
+
+  const invalidActorRes = await fetch(
+    `${baseUrl}/api/v1/system-admin/audit-logs?actorId=not-a-uuid`,
+    { headers: { Authorization: `Bearer ${adminToken}` } },
+  );
+  assert.equal(invalidActorRes.status, 400);
 });

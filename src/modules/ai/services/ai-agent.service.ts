@@ -6,10 +6,67 @@ import { accessErrors } from '../../../shared/authorization/access.errors.js';
 import { AppError } from '../../../shared/errors/app.error.js';
 import { redactSecrets } from '../../knowledge-base/utils/secret-redaction.util.js';
 import { assertAiEnabled } from '../../system-admin/middlewares/ai-kill-switch.middleware.js';
+import { resolveWorkspaceLlmKeyForRuntime } from '../../workspaces/services/workspace-llm.service.js';
 import { assertPromptSafe, scanOutputWithFirewall } from '../utils/prompt-firewall.util.js';
 
-const PROPOSAL_TTL_MS = 24 * 60 * 60 * 1000;
+export const PROPOSAL_TTL_MS = 24 * 60 * 60 * 1000;
 const VALID_ACTION_TYPES = new Set<string>(Object.values(AiActionType));
+
+/**
+ * Estimates USD cost per 1M tokens based on actual provider & model.
+ * Returns 0 for unknown providers rather than fabricating DeepSeek rates.
+ */
+export function estimateLlmCostUsd(
+  provider: string,
+  model: string,
+  promptTokens: number,
+  completionTokens: number,
+): number {
+  const normalizedProvider = provider.trim().toLowerCase();
+  const normalizedModel = model.trim().toLowerCase();
+
+  let inputPerMillion = 0;
+  let outputPerMillion = 0;
+
+  if (normalizedProvider === 'deepseek') {
+    if (normalizedModel.includes('reasoner') || normalizedModel.includes('r1')) {
+      inputPerMillion = 0.55;
+      outputPerMillion = 2.19;
+    } else {
+      inputPerMillion = 0.14;
+      outputPerMillion = 0.28;
+    }
+  } else if (normalizedProvider === 'gemini') {
+    if (normalizedModel.includes('pro')) {
+      inputPerMillion = 1.25;
+      outputPerMillion = 5.0;
+    } else {
+      // gemini-2.5-flash / gemini-2.0-flash / flash variants
+      inputPerMillion = 0.15;
+      outputPerMillion = 0.6;
+    }
+  } else if (normalizedProvider === 'openai') {
+    if (normalizedModel.includes('gpt-4o-mini') || normalizedModel.includes('mini')) {
+      inputPerMillion = 0.15;
+      outputPerMillion = 0.6;
+    } else if (normalizedModel.includes('gpt-4o')) {
+      inputPerMillion = 2.5;
+      outputPerMillion = 10.0;
+    } else {
+      inputPerMillion = 0.15;
+      outputPerMillion = 0.6;
+    }
+  } else {
+    return 0;
+  }
+
+  return Number(
+    (
+      (promptTokens / 1_000_000) * inputPerMillion +
+      (completionTokens / 1_000_000) * outputPerMillion
+    ).toFixed(6),
+  );
+}
 
 async function requireActiveBoardAiAccess(userId: string, boardId: string) {
   await assertAiEnabled();
@@ -136,7 +193,12 @@ export async function streamAgentChat(
   fetchImpl: typeof fetch = fetch,
 ) {
   const access = await requireActiveBoardAiAccess(userId, boardId);
-  await assertPromptSafe(input.question, 'user', fetchImpl, { userId, boardId });
+  await assertPromptSafe(input.question, 'user', fetchImpl, {
+    userId,
+    workspaceId: access.workspaceId,
+    boardId,
+  });
+  const byokConfig = await resolveWorkspaceLlmKeyForRuntime(access.workspaceId);
   const canPropose = access.role === 'OWNER' || access.role === BoardRole.PM;
 
   const board = await prisma.board.findUnique({
@@ -205,6 +267,17 @@ export async function streamAgentChat(
         history,
         user_role: access.role,
         domain_category: board?.workspace.domainCategory ?? null,
+        ...(byokConfig
+          ? {
+              llm_config: {
+                provider: byokConfig.provider,
+                fallback_provider: byokConfig.fallbackProvider,
+                model_name: byokConfig.modelName,
+                fallback_model_name: byokConfig.fallbackModelName,
+                api_key: byokConfig.apiKey,
+              },
+            }
+          : {}),
       }),
       signal,
     });
@@ -373,29 +446,31 @@ export async function streamAgentChat(
         const provider =
           typeof donePayload.provider === 'string' && donePayload.provider.trim()
             ? donePayload.provider.trim().toLowerCase()
-            : 'deepseek';
+            : (byokConfig?.provider ?? 'unknown');
         const model =
           typeof donePayload.model === 'string' && donePayload.model.trim()
             ? donePayload.model.trim()
-            : 'default';
-        const estimatedCostUsd = Number(
-          ((promptTokens * 0.00000014) + (completionTokens * 0.00000028)).toFixed(6),
-        );
-        void prisma.aiUsageLog
-          .create({
-            data: {
-              boardId,
-              userId,
-              provider,
-              model,
-              promptTokens,
-              completionTokens,
-              estimatedCostUsd,
-            },
-          })
-          .catch(() => undefined);
-      } catch {
-        // Non-blocking best-effort usage log
+            : (byokConfig?.modelName ?? 'unknown');
+        const estimatedCostUsd = estimateLlmCostUsd(provider, model, promptTokens, completionTokens);
+        await prisma.aiUsageLog.create({
+          data: {
+            workspaceId: access.workspaceId,
+            boardId,
+            userId,
+            provider,
+            model,
+            promptTokens,
+            completionTokens,
+            estimatedCostUsd,
+          },
+        });
+      } catch (usageError) {
+        console.warn('[ai] failed to persist AiUsageLog', {
+          workspaceId: access.workspaceId,
+          boardId,
+          userId,
+          error: usageError instanceof Error ? usageError.message : String(usageError),
+        });
       }
       writeSse(response, 'done', safeDonePayload);
       const citations = Array.isArray(scannedCitations)

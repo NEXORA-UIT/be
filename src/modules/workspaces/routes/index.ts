@@ -136,7 +136,7 @@ workspacesRouter.delete(
       req.auth.userId,
       req.user.systemRole as SystemRole,
     );
-    await deleteWorkspaceLlmConfig(workspaceId);
+    await deleteWorkspaceLlmConfig(workspaceId, req.auth.userId);
     res.json({ success: true, data: { deleted: true } });
   }),
 );

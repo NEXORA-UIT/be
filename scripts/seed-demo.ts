@@ -1,15 +1,31 @@
 import bcrypt from 'bcrypt';
 import { PrismaClient, BoardRole, ListStatusGroup, CardPriority, SystemRole, WorkspaceRole } from '@prisma/client';
 
+const isProduction = process.env.NODE_ENV === 'production';
+if (isProduction && process.env.ALLOW_DEMO_SEED_IN_PRODUCTION !== 'true') {
+  throw new Error(
+    '[seed-demo] Refusing to run demo seed in production. Set ALLOW_DEMO_SEED_IN_PRODUCTION=true to explicitly override.',
+  );
+}
+
 const databaseUrl =
   process.env.DATABASE_URL ||
-  `postgresql://${encodeURIComponent(process.env.POSTGRES_USER ?? 'nexora')}:${encodeURIComponent(process.env.POSTGRES_PASSWORD ?? '123456')}@${process.env.POSTGRES_HOST ?? 'localhost'}:${process.env.POSTGRES_PORT ?? '5432'}/${process.env.POSTGRES_DB ?? 'nexora'}?schema=public`;
+  (!isProduction && process.env.POSTGRES_PASSWORD
+    ? `postgresql://${encodeURIComponent(process.env.POSTGRES_USER ?? 'nexora')}:${encodeURIComponent(process.env.POSTGRES_PASSWORD)}@${process.env.POSTGRES_HOST ?? 'localhost'}:${process.env.POSTGRES_PORT ?? '5432'}/${process.env.POSTGRES_DB ?? 'nexora'}?schema=public`
+    : undefined);
+
+if (!databaseUrl) {
+  throw new Error('[seed-demo] DATABASE_URL (or POSTGRES_PASSWORD in non-production) is required.');
+}
 
 const prisma = new PrismaClient({
   datasources: { db: { url: databaseUrl } },
 });
 
-const DEMO_PASSWORD = process.env.DEMO_PASSWORD ?? 'Demo@123456';
+const DEMO_PASSWORD = process.env.DEMO_PASSWORD ?? (isProduction ? '' : 'Demo@123456');
+if (!DEMO_PASSWORD) {
+  throw new Error('[seed-demo] DEMO_PASSWORD is required when running in production.');
+}
 const WORKSPACE_NAME = 'Nexora Capstone Demo';
 const BOARD_NAME = 'Nexora AI Sprint 1';
 
@@ -110,11 +126,8 @@ async function upsertUser(params: {
     where: { email: params.email },
     update: {
       fullName: params.fullName,
-      passwordHash: params.passwordHash,
-      systemRole: params.systemRole ?? SystemRole.USER,
       headline: params.headline ?? null,
       skills: params.skills ?? [],
-      status: 'ACTIVE',
     },
     create: {
       email: params.email,

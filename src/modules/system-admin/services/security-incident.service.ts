@@ -1,13 +1,20 @@
 import { createHash } from 'node:crypto';
 import { prisma } from '../../../infrastructure/database/prisma.js';
 
-export type SecurityIncidentType =
-  | 'PROMPT_INJECTION'
-  | 'OUTPUT_DLP'
-  | 'CANARY_LEAK'
-  | 'PANIC_REVOKE';
+export const SECURITY_INCIDENT_TYPES = [
+  'PROMPT_INJECTION',
+  'OUTPUT_DLP',
+  'CANARY_LEAK',
+  'PANIC_REVOKE',
+] as const;
 
-export type SecurityIncidentSeverity = 'MEDIUM' | 'HIGH' | 'CRITICAL';
+export type SecurityIncidentType = (typeof SECURITY_INCIDENT_TYPES)[number];
+
+export const BYPASSABLE_INCIDENT_TYPES: ReadonlySet<string> = new Set(['PROMPT_INJECTION']);
+
+export const SECURITY_INCIDENT_SEVERITIES = ['MEDIUM', 'HIGH', 'CRITICAL'] as const;
+
+export type SecurityIncidentSeverity = (typeof SECURITY_INCIDENT_SEVERITIES)[number];
 
 export type SecurityIncidentAction = 'BLOCKED' | 'REDACTED' | 'REVOKED' | 'BYPASS_APPROVED';
 
@@ -27,13 +34,21 @@ export function hashPrompt(text: string): string {
   return createHash('sha256').update(text.trim()).digest('hex');
 }
 
-export async function hasActiveBypass(userId: string, promptHash: string): Promise<boolean> {
+export async function hasActiveBypass(
+  userId: string,
+  promptHash: string,
+  scope?: { workspaceId?: string | null; boardId?: string | null },
+): Promise<boolean> {
   try {
     const existing = await prisma.securityIncident.findFirst({
       where: {
         userId,
         promptHash,
+        actionTaken: 'BYPASS_APPROVED',
+        incidentType: { in: Array.from(BYPASSABLE_INCIDENT_TYPES) },
         bypassExpiresAt: { gt: new Date() },
+        ...(scope?.workspaceId !== undefined ? { workspaceId: scope.workspaceId } : {}),
+        ...(scope?.boardId !== undefined ? { boardId: scope.boardId } : {}),
       },
       select: { id: true },
     });

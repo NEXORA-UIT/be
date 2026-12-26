@@ -24,13 +24,15 @@ ENV NODE_ENV=production
 
 RUN apt-get update -y && apt-get install -y --no-install-recommends openssl ca-certificates && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /app/package.json ./
-COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/prisma ./prisma
-COPY --from=builder /app/dist ./dist
-COPY --from=builder /app/scripts ./scripts
-COPY --from=builder /app/docs/api/openapi ./docs/api/openapi
+COPY --from=builder --chown=node:node /app/package.json ./
+COPY --from=builder --chown=node:node /app/node_modules ./node_modules
+COPY --from=builder --chown=node:node /app/prisma ./prisma
+COPY --from=builder --chown=node:node /app/dist ./dist
+COPY --from=builder --chown=node:node /app/scripts ./scripts
+COPY --from=builder --chown=node:node /app/docs/api/openapi ./docs/api/openapi
+
+USER node
 
 EXPOSE 3000
 
-CMD ["sh", "-c", "echo 'CREATE EXTENSION IF NOT EXISTS vector;' | npx prisma db execute --stdin --schema=prisma/schema.prisma && npx prisma db push --skip-generate --accept-data-loss && (if [ \"$SEED_DEMO\" = \"true\" ]; then npx tsx scripts/seed-demo.ts; fi) && exec node dist/server.js"]
+CMD ["sh", "-c", "echo 'CREATE EXTENSION IF NOT EXISTS vector;' | npx prisma db execute --stdin --schema=prisma/schema.prisma && npx prisma migrate deploy && (if [ \"$SEED_DEMO\" = \"true\" ]; then npx tsx scripts/seed-demo.ts; fi) && exec node dist/server.js"]

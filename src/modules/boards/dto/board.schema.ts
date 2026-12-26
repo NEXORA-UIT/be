@@ -8,6 +8,18 @@ const descriptionSchema = z.string().trim().max(2000).nullable();
 const coverColorSchema = z.string().regex(/^#[0-9A-Fa-f]{6}$/);
 const coverUrlSchema = z.url().nullable();
 
+export const FUNCTIONAL_ROLES = [
+  'PM',
+  'BA',
+  'BE_DEV',
+  'FE_DEV',
+  'QA_TESTER',
+  'DEVOPS',
+  'DESIGNER',
+] as const;
+
+export type FunctionalRole = (typeof FUNCTIONAL_ROLES)[number];
+
 export const createBoardSchema = z.strictObject({
   name: boardNameSchema,
   description: descriptionSchema.optional(),
@@ -28,6 +40,7 @@ export const confirmDeleteBoardSchema = z.strictObject({
 export const addBoardMemberSchema = z.strictObject({ userId: resourceIdSchema });
 export const updateBoardMemberSchema = z
   .strictObject({
+    functionalRole: z.enum(FUNCTIONAL_ROLES).nullable().optional(),
     specialty: z.string().trim().max(120).nullable().optional(),
     skills: z.array(z.string().trim().min(1).max(60)).max(30).optional(),
     maxActiveCards: z.number().int().min(1).max(100).optional(),
@@ -35,6 +48,7 @@ export const updateBoardMemberSchema = z
   })
   .refine(
     (input) =>
+      input.functionalRole !== undefined ||
       input.specialty !== undefined ||
       input.skills !== undefined ||
       input.maxActiveCards !== undefined ||

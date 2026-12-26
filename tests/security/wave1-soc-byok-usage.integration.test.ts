@@ -10,6 +10,7 @@ import {
   getAiUsageSummary,
   listSecurityIncidents,
 } from '../../src/modules/system-admin/services/system-admin.service.js';
+import { estimateLlmCostUsd } from '../../src/modules/ai/services/ai-agent.service.js';
 import {
   assertWorkspaceOwnerOrSystemAdmin,
   deleteWorkspaceLlmConfig,
@@ -73,6 +74,9 @@ describe('Wave 1: SecurityIncident SOC Log + BYOK LLM Vault + AI Usage Tracking'
   });
 
   after(async () => {
+    await prisma.systemAuditLog.deleteMany({
+      where: { targetType: 'WORKSPACE_LLM_CONFIG', targetId: workspaceId },
+    });
     await prisma.securityIncident.deleteMany({ where: { workspaceId } });
     await prisma.aiUsageLog.deleteMany({ where: { workspaceId } });
     await prisma.workspaceLlmConfig.deleteMany({ where: { workspaceId } });
@@ -159,9 +163,37 @@ describe('Wave 1: SecurityIncident SOC Log + BYOK LLM Vault + AI Usage Tracking'
     assert.equal(capturedUrl, LLM_PROVIDER_TEST_ENDPOINTS.deepseek);
     assert.equal(testResult.ok, true);
 
-    await deleteWorkspaceLlmConfig(workspaceId);
+    // Gemini test uses x-goog-api-key header instead of ?key= query param
+    let geminiUrl = '';
+    let geminiHeader = '';
+    const geminiTest = await testWorkspaceLlmKey(workspaceId, {
+      provider: 'gemini',
+      apiKey: 'AIzaTestGeminiKey1234',
+      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+        geminiUrl = String(url);
+        const hdrs = (init?.headers ?? {}) as Record<string, string>;
+        geminiHeader = hdrs['x-goog-api-key'] ?? '';
+        return new Response('{}', { status: 200 });
+      }) as typeof fetch,
+    });
+    assert.equal(geminiUrl, LLM_PROVIDER_TEST_ENDPOINTS.gemini);
+    assert.ok(!geminiUrl.includes('?key='), 'Gemini API key must not be in query string');
+    assert.equal(geminiHeader, 'AIzaTestGeminiKey1234');
+    assert.equal(geminiTest.ok, true);
+
+    await deleteWorkspaceLlmConfig(workspaceId, ownerUserId);
     const afterDelete = await getWorkspaceLlmConfig(workspaceId);
     assert.equal(afterDelete, null);
+
+    // Verify SystemAuditLog recorded create, update, and delete
+    const byokAuditLogs = await prisma.systemAuditLog.findMany({
+      where: { targetType: 'WORKSPACE_LLM_CONFIG', targetId: workspaceId },
+      orderBy: { createdAt: 'asc' },
+    });
+    const actions = byokAuditLogs.map((l) => l.action);
+    assert.ok(actions.includes('WORKSPACE_LLM_CONFIG_CREATED'));
+    assert.ok(actions.includes('WORKSPACE_LLM_CONFIG_UPDATED'));
+    assert.ok(actions.includes('WORKSPACE_LLM_CONFIG_DELETED'));
   });
 
   it('enforces fallback status rules (429/5xx/network only, NOT 401/403/400)', () => {
@@ -195,6 +227,27 @@ describe('Wave 1: SecurityIncident SOC Log + BYOK LLM Vault + AI Usage Tracking'
         'code' in err &&
         (err as { code: string }).code === 'AI_SERVICE_DISABLED',
     );
+
+    // testWorkspaceLlmKey also enforces Global AI Kill-Switch (503)
+    await assert.rejects(
+      () => testWorkspaceLlmKey(workspaceId, { provider: 'openai' }),
+      (err: unknown) =>
+        typeof err === 'object' &&
+        err !== null &&
+        'code' in err &&
+        (err as { code: string }).code === 'AI_SERVICE_DISABLED',
+    );
+  });
+
+  it('computes per-provider/model LLM usage cost without defaulting to DeepSeek', () => {
+    const deepseekCost = estimateLlmCostUsd('deepseek', 'deepseek-chat', 1_000_000, 1_000_000);
+    const geminiProCost = estimateLlmCostUsd('gemini', 'gemini-2.5-pro', 1_000_000, 1_000_000);
+    const openai4oCost = estimateLlmCostUsd('openai', 'gpt-4o', 1_000_000, 1_000_000);
+    const unknownCost = estimateLlmCostUsd('unknown', 'unknown', 1_000_000, 1_000_000);
+    assert.equal(deepseekCost, 0.42);
+    assert.equal(geminiProCost, 6.25);
+    assert.equal(openai4oCost, 12.5);
+    assert.equal(unknownCost, 0);
   });
 
   it('aggregates AiUsageLog into 24h and 7d summaries', async () => {

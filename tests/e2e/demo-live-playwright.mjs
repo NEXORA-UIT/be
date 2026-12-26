@@ -7,15 +7,24 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const require = createRequire(import.meta.url);
 
-const { chromium } = require(
-  path.resolve(__dirname, '../../../frontend/node_modules/playwright'),
-);
+function loadPlaywright() {
+  const modulePath = process.env.PLAYWRIGHT_MODULE_PATH || 'playwright';
+  try {
+    return require(modulePath);
+  } catch (err) {
+    throw new Error(
+      `Unable to load Playwright module "${modulePath}". Install playwright or set PLAYWRIGHT_MODULE_PATH. Original error: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
+const { chromium } = loadPlaywright();
 
 const FRONTEND_URL = process.env.FRONTEND_URL ?? 'http://localhost:5173';
 const BACKEND_URL = process.env.BACKEND_URL ?? 'http://localhost:3000';
 const DEMO_PASSWORD = process.env.DEMO_PASSWORD ?? 'Demo@123456';
 const SCREENSHOT_DIR =
-  'C:\\Users\\ACER\\.gemini\\antigravity\\brain\\9b3df39c-5e46-4053-9228-53786bc9a325\\scratch\\demo-screenshots';
+  process.env.DEMO_SCREENSHOT_DIR ?? path.resolve(__dirname, '../../tmp/demo-screenshots');
 
 fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
 

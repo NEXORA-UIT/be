@@ -290,7 +290,7 @@ async function createCardRow(
   return { id: card.id, cardKey: card.cardKey, title: card.title, listId };
 }
 
-async function broadcastAiProposalUpdated(
+export async function broadcastAiProposalUpdated(
   boardId: string,
   requestedBy: string,
   payload: {

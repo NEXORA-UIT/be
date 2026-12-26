@@ -353,6 +353,7 @@ export async function updateBoardMember(
     return transaction.boardMembership.update({
       where: { id: existing.id },
       data: {
+        ...(input.functionalRole !== undefined ? { functionalRole: input.functionalRole } : {}),
         ...(input.specialty !== undefined ? { specialty: input.specialty } : {}),
         ...(input.skills !== undefined ? { skills: input.skills } : {}),
         ...(input.maxActiveCards !== undefined ? { maxActiveCards: input.maxActiveCards } : {}),

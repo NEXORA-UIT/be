@@ -10,6 +10,10 @@ import { z } from 'zod';
 import { AppError } from '../../../shared/errors/app.error.js';
 import { requireAuth } from '../../auth/middlewares/require-auth.middleware.js';
 import {
+  SECURITY_INCIDENT_SEVERITIES,
+  SECURITY_INCIDENT_TYPES,
+} from '../services/security-incident.service.js';
+import {
   approveSecurityIncidentBypass,
   getAiKillSwitch,
   getAiUsageSummary,
@@ -17,6 +21,7 @@ import {
   listAdminUsers,
   listAdminWorkspaces,
   listSecurityIncidents,
+  listSystemAuditLogs,
   panicRevokeAllTokens,
   revokeSecurityIncidentBypass,
   setAiKillSwitch,
@@ -25,6 +30,8 @@ import {
 } from '../services/system-admin.service.js';
 
 const uuid = z.string().uuid();
+const incidentTypeSchema = z.enum(SECURITY_INCIDENT_TYPES);
+const incidentSeveritySchema = z.enum(SECURITY_INCIDENT_SEVERITIES);
 const pageSchema = z.coerce.number().int().min(1).default(1);
 const limitSchema = z.coerce.number().int().min(1).max(100).default(20);
 
@@ -211,14 +218,31 @@ systemAdminRouter.get(
     if (!page.success || !limit.success) {
       throw new AppError(400, 'VALIDATION_ERROR', 'Invalid pagination parameters');
     }
-    const incidentType =
+    const rawIncidentType =
       typeof request.query.incidentType === 'string' && request.query.incidentType.trim()
         ? request.query.incidentType.trim().toUpperCase()
         : undefined;
-    const severity =
+    let incidentType: string | undefined;
+    if (rawIncidentType !== undefined) {
+      const parsedType = incidentTypeSchema.safeParse(rawIncidentType);
+      if (!parsedType.success) {
+        throw new AppError(400, 'VALIDATION_ERROR', 'Invalid incidentType filter');
+      }
+      incidentType = parsedType.data;
+    }
+
+    const rawSeverity =
       typeof request.query.severity === 'string' && request.query.severity.trim()
         ? request.query.severity.trim().toUpperCase()
         : undefined;
+    let severity: string | undefined;
+    if (rawSeverity !== undefined) {
+      const parsedSeverity = incidentSeveritySchema.safeParse(rawSeverity);
+      if (!parsedSeverity.success) {
+        throw new AppError(400, 'VALIDATION_ERROR', 'Invalid severity filter');
+      }
+      severity = parsedSeverity.data;
+    }
     const includeSynthetic = request.query.includeSynthetic === 'true';
 
     response.json({
@@ -260,5 +284,47 @@ systemAdminRouter.get(
   '/ai-usage/summary',
   wrap(async (_request, response) => {
     response.json({ success: true, data: await getAiUsageSummary() });
+  }),
+);
+
+systemAdminRouter.get(
+  '/audit-logs',
+  wrap(async (request, response) => {
+    const page = pageSchema.safeParse(request.query.page);
+    const limit = limitSchema.safeParse(request.query.limit);
+    if (!page.success || !limit.success) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Invalid pagination parameters');
+    }
+    const rawActorId =
+      typeof request.query.actorId === 'string' && request.query.actorId.trim()
+        ? request.query.actorId.trim()
+        : undefined;
+    let actorId: string | undefined;
+    if (rawActorId !== undefined) {
+      const parsedActor = uuid.safeParse(rawActorId);
+      if (!parsedActor.success) {
+        throw new AppError(400, 'VALIDATION_ERROR', 'Invalid actorId');
+      }
+      actorId = parsedActor.data;
+    }
+    const action =
+      typeof request.query.action === 'string' && request.query.action.trim()
+        ? request.query.action.trim()
+        : undefined;
+    const q =
+      typeof request.query.q === 'string' && request.query.q.trim()
+        ? request.query.q.trim()
+        : undefined;
+
+    response.json({
+      success: true,
+      data: await listSystemAuditLogs({
+        page: page.data,
+        limit: limit.data,
+        action,
+        actorId,
+        q,
+      }),
+    });
   }),
 );

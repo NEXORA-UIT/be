@@ -155,48 +155,98 @@ export async function upsertWorkspaceLlmConfig(
   if (existing) {
     const rotatingKey = Boolean(input.apiKey && input.apiKey.trim());
     const trimmedKey = rotatingKey ? input.apiKey!.trim() : null;
-    const updated = await prisma.workspaceLlmConfig.update({
-      where: { workspaceId },
-      data: {
-        provider: input.provider,
-        fallbackProvider: input.fallbackProvider ?? null,
-        modelName: input.modelName?.trim() || null,
-        fallbackModelName: input.fallbackModelName?.trim() || null,
-        isEnabled: input.isEnabled ?? existing.isEnabled,
-        updatedBy: actorUserId,
-        ...(trimmedKey
-          ? {
-              encryptedApiKey: encryptSecret(trimmedKey),
-              keyLast4: extractLast4(trimmedKey),
-              keyVersion: { increment: 1 },
-            }
-          : {}),
-      },
+    const updated = await prisma.$transaction(async (tx) => {
+      const row = await tx.workspaceLlmConfig.update({
+        where: { workspaceId },
+        data: {
+          provider: input.provider,
+          fallbackProvider: input.fallbackProvider ?? null,
+          modelName: input.modelName?.trim() || null,
+          fallbackModelName: input.fallbackModelName?.trim() || null,
+          isEnabled: input.isEnabled ?? existing.isEnabled,
+          updatedBy: actorUserId,
+          ...(trimmedKey
+            ? {
+                encryptedApiKey: encryptSecret(trimmedKey),
+                keyLast4: extractLast4(trimmedKey),
+                keyVersion: { increment: 1 },
+              }
+            : {}),
+        },
+      });
+      await tx.systemAuditLog.create({
+        data: {
+          actorUserId,
+          action: 'WORKSPACE_LLM_CONFIG_UPDATED',
+          targetType: 'WORKSPACE_LLM_CONFIG',
+          targetId: workspaceId,
+          metadata: {
+            provider: row.provider,
+            fallbackProvider: row.fallbackProvider,
+            keyVersion: row.keyVersion,
+            rotatedKey: rotatingKey,
+            isEnabled: row.isEnabled,
+          },
+        },
+      });
+      return row;
     });
     return toMaskedDto(updated);
   }
 
   const trimmedKey = input.apiKey!.trim();
-  const created = await prisma.workspaceLlmConfig.create({
-    data: {
-      workspaceId,
-      provider: input.provider,
-      fallbackProvider: input.fallbackProvider ?? null,
-      modelName: input.modelName?.trim() || null,
-      fallbackModelName: input.fallbackModelName?.trim() || null,
-      encryptedApiKey: encryptSecret(trimmedKey),
-      keyLast4: extractLast4(trimmedKey),
-      keyVersion: 1,
-      isEnabled: input.isEnabled ?? true,
-      updatedBy: actorUserId,
-    },
+  const created = await prisma.$transaction(async (tx) => {
+    const row = await tx.workspaceLlmConfig.create({
+      data: {
+        workspaceId,
+        provider: input.provider,
+        fallbackProvider: input.fallbackProvider ?? null,
+        modelName: input.modelName?.trim() || null,
+        fallbackModelName: input.fallbackModelName?.trim() || null,
+        encryptedApiKey: encryptSecret(trimmedKey),
+        keyLast4: extractLast4(trimmedKey),
+        keyVersion: 1,
+        isEnabled: input.isEnabled ?? true,
+        updatedBy: actorUserId,
+      },
+    });
+    await tx.systemAuditLog.create({
+      data: {
+        actorUserId,
+        action: 'WORKSPACE_LLM_CONFIG_CREATED',
+        targetType: 'WORKSPACE_LLM_CONFIG',
+        targetId: workspaceId,
+        metadata: {
+          provider: row.provider,
+          fallbackProvider: row.fallbackProvider,
+          keyVersion: row.keyVersion,
+          isEnabled: row.isEnabled,
+        },
+      },
+    });
+    return row;
   });
   return toMaskedDto(created);
 }
 
-export async function deleteWorkspaceLlmConfig(workspaceId: string): Promise<void> {
-  await prisma.workspaceLlmConfig.deleteMany({
-    where: { workspaceId },
+export async function deleteWorkspaceLlmConfig(
+  workspaceId: string,
+  actorUserId?: string,
+): Promise<void> {
+  await prisma.$transaction(async (tx) => {
+    const result = await tx.workspaceLlmConfig.deleteMany({
+      where: { workspaceId },
+    });
+    if (actorUserId && result.count > 0) {
+      await tx.systemAuditLog.create({
+        data: {
+          actorUserId,
+          action: 'WORKSPACE_LLM_CONFIG_DELETED',
+          targetType: 'WORKSPACE_LLM_CONFIG',
+          targetId: workspaceId,
+        },
+      });
+    }
   });
 }
 
@@ -238,6 +288,9 @@ export async function testWorkspaceLlmKey(
     fetchImpl?: typeof fetch;
   } = {},
 ): Promise<LlmKeyTestResult> {
+  // Enforce Global AI Kill-Switch on live BYOK key verification
+  await assertAiEnabled();
+
   const existing = await prisma.workspaceLlmConfig.findUnique({
     where: { workspaceId },
   });
@@ -266,9 +319,11 @@ export async function testWorkspaceLlmKey(
   let message = 'Unknown error';
 
   try {
-    const url = provider === 'gemini' ? `${endpoint}?key=${encodeURIComponent(rawApiKey)}` : endpoint;
+    const url = endpoint;
     const headers: Record<string, string> =
-      provider === 'gemini' ? {} : { Authorization: `Bearer ${rawApiKey}` };
+      provider === 'gemini'
+        ? { 'x-goog-api-key': rawApiKey }
+        : { Authorization: `Bearer ${rawApiKey}` };
 
     const response = await fetchFn(url, {
       method: 'GET',

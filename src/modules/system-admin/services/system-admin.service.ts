@@ -9,7 +9,10 @@ import { AppError } from '../../../shared/errors/app.error.js';
 import { logoutAll } from '../../auth/services/token.service.js';
 import { buildFirewallHeaders } from '../../ai/utils/prompt-firewall.util.js';
 import { getVaultHealth } from './credential-broker.service.js';
-import { recordSecurityIncident } from './security-incident.service.js';
+import {
+  BYPASSABLE_INCIDENT_TYPES,
+  recordSecurityIncident,
+} from './security-incident.service.js';
 
 export async function getAiKillSwitch() {
   const setting = await prisma.systemSetting.upsert({
@@ -513,9 +516,25 @@ export async function approveSecurityIncidentBypass(
 ) {
   const existing = await prisma.securityIncident.findUnique({
     where: { id: incidentId },
-    select: { id: true, userId: true, promptHash: true },
+    select: { id: true, userId: true, promptHash: true, incidentType: true, actionTaken: true },
   });
   if (!existing) throw accessErrors.notFound('SecurityIncident');
+
+  if (!BYPASSABLE_INCIDENT_TYPES.has(existing.incidentType)) {
+    throw new AppError(
+      400,
+      'VALIDATION_ERROR',
+      `Bypass approval is not allowed for incident type ${existing.incidentType}`,
+    );
+  }
+
+  if (!existing.promptHash) {
+    throw new AppError(
+      400,
+      'VALIDATION_ERROR',
+      'Bypass approval requires an incident with a promptHash',
+    );
+  }
 
   const ttlMinutes = input.ttlMinutes ?? 15;
   const now = new Date();
@@ -568,17 +587,19 @@ export async function approveSecurityIncidentBypass(
 export async function revokeSecurityIncidentBypass(adminUserId: string, incidentId: string) {
   const existing = await prisma.securityIncident.findUnique({
     where: { id: incidentId },
-    select: { id: true, userId: true },
+    select: { id: true, userId: true, actionTaken: true },
   });
   if (!existing) throw accessErrors.notFound('SecurityIncident');
 
+  const restoredAction =
+    existing.actionTaken === 'BYPASS_APPROVED' ? 'BLOCKED' : existing.actionTaken;
   const now = new Date();
   const updated = await prisma.$transaction(async (tx) => {
     const incident = await tx.securityIncident.update({
       where: { id: incidentId },
       data: {
         bypassExpiresAt: now,
-        actionTaken: 'BLOCKED',
+        actionTaken: restoredAction,
       },
     });
     await tx.systemAuditLog.create({
@@ -610,6 +631,79 @@ export async function revokeSecurityIncidentBypass(adminUserId: string, incident
     bypassApprovedBy: updated.bypassApprovedBy,
     isSynthetic: updated.isSynthetic,
     createdAt: updated.createdAt.toISOString(),
+  };
+}
+
+export async function listSystemAuditLogs(params: {
+  page: number;
+  limit: number;
+  action?: string;
+  actorId?: string;
+  q?: string;
+}) {
+  const where: Prisma.SystemAuditLogWhereInput = {};
+  if (params.action?.trim()) {
+    where.action = { contains: params.action.trim(), mode: 'insensitive' };
+  }
+  if (params.actorId) {
+    where.actorUserId = params.actorId;
+  }
+  if (params.q?.trim()) {
+    const query = params.q.trim();
+    const matchingUsers = await prisma.user.findMany({
+      where: {
+        OR: [
+          { email: { contains: query, mode: 'insensitive' } },
+          { fullName: { contains: query, mode: 'insensitive' } },
+        ],
+      },
+      select: { id: true },
+      take: 100,
+    });
+    const matchingUserIds = matchingUsers.map((u) => u.id);
+    where.OR = [
+      { action: { contains: query, mode: 'insensitive' } },
+      { targetType: { contains: query, mode: 'insensitive' } },
+      { targetId: { contains: query, mode: 'insensitive' } },
+      ...(matchingUserIds.length > 0 ? [{ actorUserId: { in: matchingUserIds } }] : []),
+    ];
+  }
+
+  const [total, rows] = await Promise.all([
+    prisma.systemAuditLog.count({ where }),
+    prisma.systemAuditLog.findMany({
+      where,
+      orderBy: { createdAt: 'desc' },
+      skip: (params.page - 1) * params.limit,
+      take: params.limit,
+    }),
+  ]);
+
+  const actorIds = Array.from(new Set(rows.map((r) => r.actorUserId)));
+  const actors =
+    actorIds.length > 0
+      ? await prisma.user.findMany({
+          where: { id: { in: actorIds } },
+          select: { id: true, email: true, fullName: true },
+        })
+      : [];
+  const actorMap = new Map(actors.map((a) => [a.id, a]));
+
+  return {
+    items: rows.map((row) => ({
+      id: row.id,
+      actorId: row.actorUserId,
+      actor: actorMap.get(row.actorUserId) ?? null,
+      action: row.action,
+      targetType: row.targetType,
+      targetId: row.targetId,
+      details: row.metadata ?? null,
+      metadata: row.metadata ?? null,
+      createdAt: row.createdAt.toISOString(),
+    })),
+    total,
+    page: params.page,
+    limit: params.limit,
   };
 }
 

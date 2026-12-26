@@ -182,10 +182,13 @@ aiRouter.get(
         : undefined;
     const offset =
       rawOffset !== undefined && Number.isFinite(rawOffset) ? Math.max(0, rawOffset) : undefined;
-    const cursor =
-      typeof request.query.cursor === 'string' && uuid.safeParse(request.query.cursor).success
-        ? request.query.cursor
-        : undefined;
+    let cursor: string | undefined;
+    if (request.query.cursor !== undefined) {
+      if (typeof request.query.cursor !== 'string' || !uuid.safeParse(request.query.cursor).success) {
+        throw new AppError(400, 'VALIDATION_ERROR', 'Invalid cursor');
+      }
+      cursor = request.query.cursor;
+    }
 
     response.json({
       success: true,
