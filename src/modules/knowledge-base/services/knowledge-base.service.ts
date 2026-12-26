@@ -365,7 +365,7 @@ export async function executeRagQuery(
   historyEntryId: string;
 }> {
   await requireActiveBoardReadAccess(userId, boardId);
-  await assertPromptSafe(input.question, 'rag');
+  await assertPromptSafe(input.question, 'rag', fetch, { userId, boardId });
 
   const aiResult: AiAnswerResult = await deps.aiClient.answerQuestion({
     boardId,

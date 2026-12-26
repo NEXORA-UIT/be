@@ -1,4 +1,4 @@
-import { SystemRole, UserStatus } from '@prisma/client';
+import { type Prisma, SystemRole, UserStatus } from '@prisma/client';
 import { prisma } from '../../../infrastructure/database/prisma.js';
 import {
   disconnectRealtimeUser,
@@ -9,6 +9,10 @@ import { AppError } from '../../../shared/errors/app.error.js';
 import { logoutAll } from '../../auth/services/token.service.js';
 import { buildFirewallHeaders } from '../../ai/utils/prompt-firewall.util.js';
 import { getVaultHealth } from './credential-broker.service.js';
+import {
+  BYPASSABLE_INCIDENT_TYPES,
+  recordSecurityIncident,
+} from './security-incident.service.js';
 
 export async function getAiKillSwitch() {
   const setting = await prisma.systemSetting.upsert({
@@ -354,11 +358,352 @@ export async function panicRevokeAllTokens(
     revokedAt: now.toISOString(),
   });
 
+  await recordSecurityIncident({
+    userId: actorUserId,
+    incidentType: 'PANIC_REVOKE',
+    severity: 'CRITICAL',
+    actionTaken: 'REVOKED',
+    summary: `Panic revoke executed: ${githubCount} GitHub tokens, ${oauthCount} OAuth tokens, ${revokedSessions} sessions revoked`,
+  });
+
   return {
     revokedGithubTokens: githubCount,
     revokedOAuthTokens: oauthCount,
     revokedSessions,
     revokedAt: now.toISOString(),
+  };
+}
+
+export async function listSecurityIncidents(params: {
+  page: number;
+  limit: number;
+  incidentType?: string;
+  severity?: string;
+  includeSynthetic?: boolean;
+}) {
+  const where: Prisma.SecurityIncidentWhereInput = {};
+  if (params.incidentType) {
+    where.incidentType = params.incidentType;
+  }
+  if (params.severity) {
+    where.severity = params.severity;
+  }
+  if (!params.includeSynthetic) {
+    where.isSynthetic = false;
+  }
+
+  const [total, rows] = await Promise.all([
+    prisma.securityIncident.count({ where }),
+    prisma.securityIncident.findMany({
+      where,
+      orderBy: { createdAt: 'desc' },
+      skip: (params.page - 1) * params.limit,
+      take: params.limit,
+    }),
+  ]);
+
+  const userIds = Array.from(
+    new Set(rows.map((r) => r.userId).filter((id): id is string => Boolean(id))),
+  );
+  const users =
+    userIds.length > 0
+      ? await prisma.user.findMany({
+          where: { id: { in: userIds } },
+          select: { id: true, email: true, fullName: true, status: true },
+        })
+      : [];
+  const userMap = new Map(users.map((u) => [u.id, u]));
+
+  return {
+    items: rows.map((row) => ({
+      id: row.id,
+      userId: row.userId,
+      user: row.userId ? userMap.get(row.userId) ?? null : null,
+      workspaceId: row.workspaceId,
+      boardId: row.boardId,
+      incidentType: row.incidentType,
+      severity: row.severity,
+      actionTaken: row.actionTaken,
+      summary: row.summary,
+      promptHash: row.promptHash,
+      bypassApprovedAt: row.bypassApprovedAt ? row.bypassApprovedAt.toISOString() : null,
+      bypassExpiresAt: row.bypassExpiresAt ? row.bypassExpiresAt.toISOString() : null,
+      bypassApprovedBy: row.bypassApprovedBy,
+      isSynthetic: row.isSynthetic,
+      createdAt: row.createdAt.toISOString(),
+    })),
+    total,
+    page: params.page,
+    limit: params.limit,
+  };
+}
+
+type AiUsageWindowSummary = {
+  totalPromptTokens: number;
+  totalCompletionTokens: number;
+  totalEstimatedCostUsd: number;
+  requestCount: number;
+  byProvider: Array<{
+    provider: string;
+    promptTokens: number;
+    completionTokens: number;
+    estimatedCostUsd: number;
+    requestCount: number;
+  }>;
+};
+
+async function aggregateAiUsageSince(since: Date): Promise<AiUsageWindowSummary> {
+  const rows = await prisma.aiUsageLog.groupBy({
+    by: ['provider'],
+    where: { createdAt: { gte: since } },
+    _sum: {
+      promptTokens: true,
+      completionTokens: true,
+      estimatedCostUsd: true,
+    },
+    _count: { _all: true },
+  });
+
+  let totalPromptTokens = 0;
+  let totalCompletionTokens = 0;
+  let totalEstimatedCostUsd = 0;
+  let requestCount = 0;
+
+  const byProvider = rows.map((r) => {
+    const promptTokens = r._sum.promptTokens ?? 0;
+    const completionTokens = r._sum.completionTokens ?? 0;
+    const estimatedCostUsd = Number((r._sum.estimatedCostUsd ?? 0).toFixed(6));
+    const count = r._count._all;
+    totalPromptTokens += promptTokens;
+    totalCompletionTokens += completionTokens;
+    totalEstimatedCostUsd += estimatedCostUsd;
+    requestCount += count;
+    return {
+      provider: r.provider,
+      promptTokens,
+      completionTokens,
+      estimatedCostUsd,
+      requestCount: count,
+    };
+  });
+
+  return {
+    totalPromptTokens,
+    totalCompletionTokens,
+    totalEstimatedCostUsd: Number(totalEstimatedCostUsd.toFixed(6)),
+    requestCount,
+    byProvider,
+  };
+}
+
+export async function getAiUsageSummary() {
+  const now = Date.now();
+  const since24h = new Date(now - 24 * 60 * 60 * 1000);
+  const since7d = new Date(now - 7 * 24 * 60 * 60 * 1000);
+
+  const [last24h, last7d] = await Promise.all([
+    aggregateAiUsageSince(since24h),
+    aggregateAiUsageSince(since7d),
+  ]);
+
+  return { last24h, last7d };
+}
+
+export async function approveSecurityIncidentBypass(
+  adminUserId: string,
+  incidentId: string,
+  input: { ttlMinutes?: number; note?: string },
+) {
+  const existing = await prisma.securityIncident.findUnique({
+    where: { id: incidentId },
+    select: { id: true, userId: true, promptHash: true, incidentType: true, actionTaken: true },
+  });
+  if (!existing) throw accessErrors.notFound('SecurityIncident');
+
+  if (!BYPASSABLE_INCIDENT_TYPES.has(existing.incidentType)) {
+    throw new AppError(
+      400,
+      'VALIDATION_ERROR',
+      `Bypass approval is not allowed for incident type ${existing.incidentType}`,
+    );
+  }
+
+  if (!existing.promptHash) {
+    throw new AppError(
+      400,
+      'VALIDATION_ERROR',
+      'Bypass approval requires an incident with a promptHash',
+    );
+  }
+
+  const ttlMinutes = input.ttlMinutes ?? 15;
+  const now = new Date();
+  const bypassExpiresAt = new Date(now.getTime() + ttlMinutes * 60_000);
+
+  const updated = await prisma.$transaction(async (tx) => {
+    const incident = await tx.securityIncident.update({
+      where: { id: incidentId },
+      data: {
+        bypassApprovedAt: now,
+        bypassExpiresAt,
+        bypassApprovedBy: adminUserId,
+        actionTaken: 'BYPASS_APPROVED',
+      },
+    });
+    await tx.systemAuditLog.create({
+      data: {
+        actorUserId: adminUserId,
+        action: 'SECURITY_INCIDENT_BYPASS_APPROVED',
+        targetType: 'SECURITY_INCIDENT',
+        targetId: incidentId,
+        metadata: {
+          userId: existing.userId,
+          ttlMinutes,
+          ...(input.note ? { note: input.note } : {}),
+        },
+      },
+    });
+    return incident;
+  });
+
+  return {
+    id: updated.id,
+    userId: updated.userId,
+    workspaceId: updated.workspaceId,
+    boardId: updated.boardId,
+    incidentType: updated.incidentType,
+    severity: updated.severity,
+    actionTaken: updated.actionTaken,
+    summary: updated.summary,
+    promptHash: updated.promptHash,
+    bypassApprovedAt: updated.bypassApprovedAt ? updated.bypassApprovedAt.toISOString() : null,
+    bypassExpiresAt: updated.bypassExpiresAt ? updated.bypassExpiresAt.toISOString() : null,
+    bypassApprovedBy: updated.bypassApprovedBy,
+    isSynthetic: updated.isSynthetic,
+    createdAt: updated.createdAt.toISOString(),
+  };
+}
+
+export async function revokeSecurityIncidentBypass(adminUserId: string, incidentId: string) {
+  const existing = await prisma.securityIncident.findUnique({
+    where: { id: incidentId },
+    select: { id: true, userId: true, actionTaken: true },
+  });
+  if (!existing) throw accessErrors.notFound('SecurityIncident');
+
+  const restoredAction =
+    existing.actionTaken === 'BYPASS_APPROVED' ? 'BLOCKED' : existing.actionTaken;
+  const now = new Date();
+  const updated = await prisma.$transaction(async (tx) => {
+    const incident = await tx.securityIncident.update({
+      where: { id: incidentId },
+      data: {
+        bypassExpiresAt: now,
+        actionTaken: restoredAction,
+      },
+    });
+    await tx.systemAuditLog.create({
+      data: {
+        actorUserId: adminUserId,
+        action: 'SECURITY_INCIDENT_BYPASS_REVOKED',
+        targetType: 'SECURITY_INCIDENT',
+        targetId: incidentId,
+        metadata: {
+          userId: existing.userId,
+        },
+      },
+    });
+    return incident;
+  });
+
+  return {
+    id: updated.id,
+    userId: updated.userId,
+    workspaceId: updated.workspaceId,
+    boardId: updated.boardId,
+    incidentType: updated.incidentType,
+    severity: updated.severity,
+    actionTaken: updated.actionTaken,
+    summary: updated.summary,
+    promptHash: updated.promptHash,
+    bypassApprovedAt: updated.bypassApprovedAt ? updated.bypassApprovedAt.toISOString() : null,
+    bypassExpiresAt: updated.bypassExpiresAt ? updated.bypassExpiresAt.toISOString() : null,
+    bypassApprovedBy: updated.bypassApprovedBy,
+    isSynthetic: updated.isSynthetic,
+    createdAt: updated.createdAt.toISOString(),
+  };
+}
+
+export async function listSystemAuditLogs(params: {
+  page: number;
+  limit: number;
+  action?: string;
+  actorId?: string;
+  q?: string;
+}) {
+  const where: Prisma.SystemAuditLogWhereInput = {};
+  if (params.action?.trim()) {
+    where.action = { contains: params.action.trim(), mode: 'insensitive' };
+  }
+  if (params.actorId) {
+    where.actorUserId = params.actorId;
+  }
+  if (params.q?.trim()) {
+    const query = params.q.trim();
+    const matchingUsers = await prisma.user.findMany({
+      where: {
+        OR: [
+          { email: { contains: query, mode: 'insensitive' } },
+          { fullName: { contains: query, mode: 'insensitive' } },
+        ],
+      },
+      select: { id: true },
+      take: 100,
+    });
+    const matchingUserIds = matchingUsers.map((u) => u.id);
+    where.OR = [
+      { action: { contains: query, mode: 'insensitive' } },
+      { targetType: { contains: query, mode: 'insensitive' } },
+      { targetId: { contains: query, mode: 'insensitive' } },
+      ...(matchingUserIds.length > 0 ? [{ actorUserId: { in: matchingUserIds } }] : []),
+    ];
+  }
+
+  const [total, rows] = await Promise.all([
+    prisma.systemAuditLog.count({ where }),
+    prisma.systemAuditLog.findMany({
+      where,
+      orderBy: { createdAt: 'desc' },
+      skip: (params.page - 1) * params.limit,
+      take: params.limit,
+    }),
+  ]);
+
+  const actorIds = Array.from(new Set(rows.map((r) => r.actorUserId)));
+  const actors =
+    actorIds.length > 0
+      ? await prisma.user.findMany({
+          where: { id: { in: actorIds } },
+          select: { id: true, email: true, fullName: true },
+        })
+      : [];
+  const actorMap = new Map(actors.map((a) => [a.id, a]));
+
+  return {
+    items: rows.map((row) => ({
+      id: row.id,
+      actorId: row.actorUserId,
+      actor: actorMap.get(row.actorUserId) ?? null,
+      action: row.action,
+      targetType: row.targetType,
+      targetId: row.targetId,
+      details: row.metadata ?? null,
+      metadata: row.metadata ?? null,
+      createdAt: row.createdAt.toISOString(),
+    })),
+    total,
+    page: params.page,
+    limit: params.limit,
   };
 }
 

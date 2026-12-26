@@ -7,3 +7,5 @@ chemgio/
 !.env.local.example
 !.env.production.example
 *.tsbuildinfo
+__pycache__/
+*.pyc

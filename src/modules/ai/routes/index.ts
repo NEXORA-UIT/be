@@ -14,8 +14,10 @@ import {
 import {
   decideProposal,
   decideProposalSchema,
+  getBoardProposal,
   listBoardProposals,
 } from '../services/ai-proposal.service.js';
+import { generateSrsSprintPlan } from '../../boards/services/board-playbook.service.js';
 
 const uuid = z.string().uuid();
 const createConvSchema = z.object({ title: z.string().trim().max(200).optional() }).strict();
@@ -123,6 +125,35 @@ aiRouter.post(
   }),
 );
 
+const srsPlanSchema = z.object({
+  documentId: uuid.optional(),
+  srsText: z.string().max(20_000).optional(),
+  goal: z.string().max(500).optional(),
+  targetListId: uuid.optional(),
+});
+
+aiRouter.post(
+  '/boards/:boardId/ai/srs-plan',
+  requireAuth,
+  requireAiEnabled,
+  wrap(async (request, response) => {
+    const parsed = srsPlanSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      throw new AppError(
+        400,
+        'VALIDATION_ERROR',
+        parsed.error.issues[0]?.message ?? 'Invalid SRS plan payload',
+      );
+    }
+    const data = await generateSrsSprintPlan(
+      request.auth.userId,
+      paramUuid(request, 'boardId'),
+      parsed.data,
+    );
+    response.status(201).json({ success: true, data });
+  }),
+);
+
 aiRouter.get(
   '/boards/:boardId/ai/proposals',
   requireAuth,
@@ -133,9 +164,56 @@ aiRouter.get(
       rawStatus && Object.values(AiProposalStatus).includes(rawStatus as AiProposalStatus)
         ? (rawStatus as AiProposalStatus)
         : undefined;
+    const rawConversationId =
+      typeof request.query.conversationId === 'string' ? request.query.conversationId : undefined;
+    const conversationId =
+      rawConversationId && uuid.safeParse(rawConversationId).success
+        ? rawConversationId
+        : undefined;
+    const rawLimit =
+      typeof request.query.limit === 'string' ? Number.parseInt(request.query.limit, 10) : undefined;
+    const limit =
+      rawLimit !== undefined && Number.isFinite(rawLimit)
+        ? Math.max(1, Math.min(rawLimit, 100))
+        : undefined;
+    const rawOffset =
+      typeof request.query.offset === 'string'
+        ? Number.parseInt(request.query.offset, 10)
+        : undefined;
+    const offset =
+      rawOffset !== undefined && Number.isFinite(rawOffset) ? Math.max(0, rawOffset) : undefined;
+    let cursor: string | undefined;
+    if (request.query.cursor !== undefined) {
+      if (typeof request.query.cursor !== 'string' || !uuid.safeParse(request.query.cursor).success) {
+        throw new AppError(400, 'VALIDATION_ERROR', 'Invalid cursor');
+      }
+      cursor = request.query.cursor;
+    }
+
     response.json({
       success: true,
-      data: await listBoardProposals(request.auth.userId, paramUuid(request, 'boardId'), status),
+      data: await listBoardProposals(request.auth.userId, paramUuid(request, 'boardId'), {
+        status,
+        conversationId,
+        limit,
+        offset,
+        cursor,
+      }),
+    });
+  }),
+);
+
+aiRouter.get(
+  '/boards/:boardId/ai/proposals/:proposalId',
+  requireAuth,
+  wrap(async (request, response) => {
+    response.json({
+      success: true,
+      data: await getBoardProposal(
+        request.auth.userId,
+        paramUuid(request, 'boardId'),
+        paramUuid(request, 'proposalId'),
+      ),
     });
   }),
 );

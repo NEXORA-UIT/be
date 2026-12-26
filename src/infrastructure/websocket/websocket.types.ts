@@ -99,6 +99,8 @@ export interface AiProposalUpdatedPayload {
   boardId: string;
   status: string;
   actionType?: string;
+  decidedBy?: string;
+  conversationId?: string;
 }
 
 export interface UserRealtimeEnvelope<T = unknown> {

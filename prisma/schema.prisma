@@ -177,6 +177,7 @@ model Workspace {
   boards         Board[]
   invitations    WorkspaceInvitation[]
   auditLogs      WorkspaceAuditLog[]
+  llmConfig      WorkspaceLlmConfig?
 }
 
 model WorkspaceMembership {
@@ -239,8 +240,10 @@ model Board {
   description   String?
   coverColor    String?
   coverUrl      String?
-  archivedAt    DateTime?         @db.Timestamptz(3)
-  createdAt     DateTime          @default(now()) @db.Timestamptz(3)
+  archivedAt       DateTime?         @db.Timestamptz(3)
+  playbookTemplate String?
+  playbookMarkdown String?           @db.Text
+  createdAt        DateTime          @default(now()) @db.Timestamptz(3)
   updatedAt     DateTime          @updatedAt @db.Timestamptz(3)
   workspace     Workspace         @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   memberships   BoardMembership[]
@@ -265,6 +268,7 @@ model BoardMembership {
   role                  BoardRole             @default(MEMBER)
   appointedBy           String?               @db.Uuid
   appointmentProvenance AppointmentProvenance @default(UNKNOWN)
+  functionalRole        String?
   specialty             String?
   skills                String[]              @default([])
   maxActiveCards        Int                   @default(5)
@@ -611,10 +615,14 @@ model AiMessage {
   conversationId String         @db.Uuid
   role           AiMessageRole
   content        String         @db.Text
-  citations      Json?          @db.JsonB
-  toolCalls      Json?          @db.JsonB
-  createdAt      DateTime       @default(now()) @db.Timestamptz(3)
-  conversation   AiConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  citations       Json?          @db.JsonB
+  toolCalls       Json?          @db.JsonB
+  referencedCards Json?          @db.JsonB
+  status          String?
+  executionSteps  Json?          @db.JsonB
+  createdAt       DateTime       @default(now()) @db.Timestamptz(3)
+  conversation    AiConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  proposals       AiProposal[]
 
   @@index([conversationId, createdAt])
 }
@@ -623,11 +631,14 @@ model AiProposal {
   id                  String           @id @default(uuid()) @db.Uuid
   boardId             String           @db.Uuid
   conversationId      String?          @db.Uuid
+  messageId           String?          @db.Uuid
   requestedBy         String           @db.Uuid
   decidedBy           String?          @db.Uuid
   actionType        AiActionType
   status              AiProposalStatus @default(PENDING)
   summary             String
+  reason              String?
+  assignmentWarning   String?
   payloadJson         Json             @db.JsonB
   editedPayload       Json?            @db.JsonB
   targetSnapshotsJson Json?            @db.JsonB
@@ -639,11 +650,13 @@ model AiProposal {
   updatedAt           DateTime         @updatedAt @db.Timestamptz(3)
   board               Board            @relation(fields: [boardId], references: [id], onDelete: Cascade)
   conversation        AiConversation?  @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+  message             AiMessage?       @relation(fields: [messageId], references: [id], onDelete: SetNull)
   requester           User             @relation("AiProposalRequester", fields: [requestedBy], references: [id], onDelete: Restrict)
   decider             User?            @relation("AiProposalDecider", fields: [decidedBy], references: [id], onDelete: SetNull)
 
   @@index([boardId, status, createdAt])
   @@index([conversationId])
+  @@index([messageId])
 }
 
 model SystemSetting {
@@ -653,4 +666,74 @@ model SystemSetting {
   updatedBy          String?  @db.Uuid
   createdAt          DateTime @default(now()) @db.Timestamptz(3)
   updatedAt          DateTime @updatedAt @db.Timestamptz(3)
+}
+
+model SecurityIncident {
+  id               String    @id @default(uuid()) @db.Uuid
+  userId           String?   @db.Uuid
+  workspaceId      String?   @db.Uuid
+  boardId          String?   @db.Uuid
+  incidentType     String
+  severity         String
+  actionTaken      String
+  summary          String
+  promptHash       String?   @db.VarChar(64)
+  bypassApprovedAt DateTime? @db.Timestamptz(3)
+  bypassExpiresAt  DateTime? @db.Timestamptz(3)
+  bypassApprovedBy String?   @db.Uuid
+  isSynthetic      Boolean   @default(false)
+  createdAt        DateTime  @default(now()) @db.Timestamptz(3)
+
+  @@index([createdAt])
+  @@index([incidentType, createdAt])
+  @@index([userId])
+  @@index([userId, promptHash, bypassExpiresAt])
+}
+
+model SystemAuditLog {
+  id          String   @id @default(uuid()) @db.Uuid
+  actorUserId String   @db.Uuid
+  action      String
+  targetType  String
+  targetId    String
+  metadata    Json?
+  createdAt   DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([targetType, targetId, createdAt])
+  @@index([actorUserId, createdAt])
+}
+
+model WorkspaceLlmConfig {
+  id                String    @id @default(uuid()) @db.Uuid
+  workspaceId       String    @unique @db.Uuid
+  provider          String
+  fallbackProvider  String?
+  modelName         String?
+  fallbackModelName String?
+  encryptedApiKey   String
+  keyLast4          String
+  keyVersion        Int       @default(1)
+  isEnabled         Boolean   @default(true)
+  lastTestedAt      DateTime? @db.Timestamptz(3)
+  lastTestStatus    String?
+  updatedBy         String    @db.Uuid
+  createdAt         DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime  @updatedAt @db.Timestamptz(3)
+  workspace         Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+}
+
+model AiUsageLog {
+  id               String   @id @default(uuid()) @db.Uuid
+  workspaceId      String?  @db.Uuid
+  boardId          String?  @db.Uuid
+  userId           String?  @db.Uuid
+  provider         String
+  model            String
+  promptTokens     Int      @default(0)
+  completionTokens Int      @default(0)
+  estimatedCostUsd Float    @default(0)
+  createdAt        DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([createdAt])
+  @@index([workspaceId, createdAt])
 }

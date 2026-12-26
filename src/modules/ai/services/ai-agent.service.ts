@@ -6,10 +6,67 @@ import { accessErrors } from '../../../shared/authorization/access.errors.js';
 import { AppError } from '../../../shared/errors/app.error.js';
 import { redactSecrets } from '../../knowledge-base/utils/secret-redaction.util.js';
 import { assertAiEnabled } from '../../system-admin/middlewares/ai-kill-switch.middleware.js';
+import { resolveWorkspaceLlmKeyForRuntime } from '../../workspaces/services/workspace-llm.service.js';
 import { assertPromptSafe, scanOutputWithFirewall } from '../utils/prompt-firewall.util.js';
 
-const PROPOSAL_TTL_MS = 24 * 60 * 60 * 1000;
+export const PROPOSAL_TTL_MS = 24 * 60 * 60 * 1000;
 const VALID_ACTION_TYPES = new Set<string>(Object.values(AiActionType));
+
+/**
+ * Estimates USD cost per 1M tokens based on actual provider & model.
+ * Returns 0 for unknown providers rather than fabricating DeepSeek rates.
+ */
+export function estimateLlmCostUsd(
+  provider: string,
+  model: string,
+  promptTokens: number,
+  completionTokens: number,
+): number {
+  const normalizedProvider = provider.trim().toLowerCase();
+  const normalizedModel = model.trim().toLowerCase();
+
+  let inputPerMillion = 0;
+  let outputPerMillion = 0;
+
+  if (normalizedProvider === 'deepseek') {
+    if (normalizedModel.includes('reasoner') || normalizedModel.includes('r1')) {
+      inputPerMillion = 0.55;
+      outputPerMillion = 2.19;
+    } else {
+      inputPerMillion = 0.14;
+      outputPerMillion = 0.28;
+    }
+  } else if (normalizedProvider === 'gemini') {
+    if (normalizedModel.includes('pro')) {
+      inputPerMillion = 1.25;
+      outputPerMillion = 5.0;
+    } else {
+      // gemini-2.5-flash / gemini-2.0-flash / flash variants
+      inputPerMillion = 0.15;
+      outputPerMillion = 0.6;
+    }
+  } else if (normalizedProvider === 'openai') {
+    if (normalizedModel.includes('gpt-4o-mini') || normalizedModel.includes('mini')) {
+      inputPerMillion = 0.15;
+      outputPerMillion = 0.6;
+    } else if (normalizedModel.includes('gpt-4o')) {
+      inputPerMillion = 2.5;
+      outputPerMillion = 10.0;
+    } else {
+      inputPerMillion = 0.15;
+      outputPerMillion = 0.6;
+    }
+  } else {
+    return 0;
+  }
+
+  return Number(
+    (
+      (promptTokens / 1_000_000) * inputPerMillion +
+      (completionTokens / 1_000_000) * outputPerMillion
+    ).toFixed(6),
+  );
+}
 
 async function requireActiveBoardAiAccess(userId: string, boardId: string) {
   await assertAiEnabled();
@@ -113,6 +170,10 @@ type UpstreamProposal = {
   actionType?: string;
   action_type?: string;
   summary?: string;
+  reason?: string;
+  rationale?: string;
+  assignmentWarning?: string;
+  assignment_warning?: string;
   payload?: Record<string, unknown>;
   payloadJson?: Record<string, unknown>;
   targetSnapshots?: unknown;
@@ -132,7 +193,12 @@ export async function streamAgentChat(
   fetchImpl: typeof fetch = fetch,
 ) {
   const access = await requireActiveBoardAiAccess(userId, boardId);
-  await assertPromptSafe(input.question, 'user', fetchImpl);
+  await assertPromptSafe(input.question, 'user', fetchImpl, {
+    userId,
+    workspaceId: access.workspaceId,
+    boardId,
+  });
+  const byokConfig = await resolveWorkspaceLlmKeyForRuntime(access.workspaceId);
   const canPropose = access.role === 'OWNER' || access.role === BoardRole.PM;
 
   const board = await prisma.board.findUnique({
@@ -201,6 +267,17 @@ export async function streamAgentChat(
         history,
         user_role: access.role,
         domain_category: board?.workspace.domainCategory ?? null,
+        ...(byokConfig
+          ? {
+              llm_config: {
+                provider: byokConfig.provider,
+                fallback_provider: byokConfig.fallbackProvider,
+                model_name: byokConfig.modelName,
+                fallback_model_name: byokConfig.fallbackModelName,
+                api_key: byokConfig.apiKey,
+              },
+            }
+          : {}),
       }),
       signal,
     });
@@ -272,6 +349,7 @@ export async function streamAgentChat(
     }
 
     if (donePayload && !hadError && !abortController.signal.aborted) {
+      writeSse(response, 'status', { message: 'Verifying response safety...' });
       const rawAnswerText =
         typeof donePayload.answer === 'string' ? donePayload.answer : accumulatedDelta;
       const firewallScan = await scanOutputWithFirewall(rawAnswerText, fetchImpl);
@@ -300,6 +378,9 @@ export async function streamAgentChat(
         try {
           return redactJsonValue(JSON.parse(scan.redactedText)) as T;
         } catch {
+          if (scan.alertTriggered || scan.canaryLeaked) {
+            return (Array.isArray(field) ? [] : null) as T;
+          }
           return redactJsonValue(field) as T;
         }
       };
@@ -310,6 +391,20 @@ export async function streamAgentChat(
       const scannedToolCalls = Array.isArray(donePayload.tool_calls)
         ? await scanJsonField(donePayload.tool_calls)
         : undefined;
+      const scannedReferencedCards = Array.isArray(donePayload.referenced_cards)
+        ? await scanJsonField(donePayload.referenced_cards)
+        : Array.isArray(donePayload.referencedCards)
+          ? await scanJsonField(donePayload.referencedCards)
+          : undefined;
+      const scannedExecutionSteps = Array.isArray(donePayload.execution_steps)
+        ? await scanJsonField(donePayload.execution_steps)
+        : Array.isArray(donePayload.executionSteps)
+          ? await scanJsonField(donePayload.executionSteps)
+          : undefined;
+      const messageStatus =
+        typeof donePayload.status === 'string' && donePayload.status.trim()
+          ? donePayload.status.trim()
+          : undefined;
       const rawUpstreamProposals = Array.isArray(donePayload.proposed_actions)
         ? donePayload.proposed_actions
         : Array.isArray(donePayload.proposals)
@@ -333,12 +428,62 @@ export async function streamAgentChat(
             ? { proposals: scannedProposals ?? [] }
             : {}),
       };
+
+      // Best-effort token & cost usage logging
+      try {
+        const usage =
+          donePayload.usage && typeof donePayload.usage === 'object'
+            ? (donePayload.usage as Record<string, unknown>)
+            : null;
+        const promptTokens =
+          typeof usage?.prompt_tokens === 'number' && usage.prompt_tokens >= 0
+            ? Math.round(usage.prompt_tokens)
+            : Math.max(1, Math.ceil((input.question?.length ?? 0) / 4));
+        const completionTokens =
+          typeof usage?.completion_tokens === 'number' && usage.completion_tokens >= 0
+            ? Math.round(usage.completion_tokens)
+            : Math.max(1, Math.ceil(answerText.length / 4));
+        const provider =
+          typeof donePayload.provider === 'string' && donePayload.provider.trim()
+            ? donePayload.provider.trim().toLowerCase()
+            : (byokConfig?.provider ?? 'unknown');
+        const model =
+          typeof donePayload.model === 'string' && donePayload.model.trim()
+            ? donePayload.model.trim()
+            : (byokConfig?.modelName ?? 'unknown');
+        const estimatedCostUsd = estimateLlmCostUsd(provider, model, promptTokens, completionTokens);
+        await prisma.aiUsageLog.create({
+          data: {
+            workspaceId: access.workspaceId,
+            boardId,
+            userId,
+            provider,
+            model,
+            promptTokens,
+            completionTokens,
+            estimatedCostUsd,
+          },
+        });
+      } catch (usageError) {
+        console.warn('[ai] failed to persist AiUsageLog', {
+          workspaceId: access.workspaceId,
+          boardId,
+          userId,
+          error: usageError instanceof Error ? usageError.message : String(usageError),
+        });
+      }
       writeSse(response, 'done', safeDonePayload);
       const citations = Array.isArray(scannedCitations)
         ? (scannedCitations as Prisma.InputJsonValue)
         : Prisma.JsonNull;
       const toolCalls = Array.isArray(scannedToolCalls)
         ? (scannedToolCalls as Prisma.InputJsonValue)
+        : Prisma.JsonNull;
+      const referencedCards = Array.isArray(scannedReferencedCards)
+        ? (scannedReferencedCards as Prisma.InputJsonValue)
+        : Prisma.JsonNull;
+      const executionSteps = Array.isArray(scannedExecutionSteps)
+        ? (scannedExecutionSteps as Prisma.InputJsonValue)
         : Prisma.JsonNull;
       const upstreamProposals = scannedProposals ?? [];
       const rawProposals = canPropose ? (upstreamProposals as UpstreamProposal[]) : [];
@@ -367,6 +512,9 @@ export async function streamAgentChat(
               content: answerText,
               citations,
               toolCalls,
+              referencedCards,
+              status: messageStatus ?? null,
+              executionSteps,
             },
           });
           const createdProposalIds: string[] = [];
@@ -375,14 +523,35 @@ export async function streamAgentChat(
             if (!VALID_ACTION_TYPES.has(typeCandidate)) continue;
             const payload = p.payloadJson ?? p.payload ?? {};
             const snapshots = p.targetSnapshotsJson ?? p.targetSnapshots ?? null;
+            const rawReason =
+              p.reason ??
+              p.rationale ??
+              (typeof payload.reason === 'string'
+                ? payload.reason
+                : typeof payload.rationale === 'string'
+                  ? payload.rationale
+                  : undefined);
+            const rawAssignmentWarning =
+              p.assignmentWarning ??
+              p.assignment_warning ??
+              (typeof payload.assignmentWarning === 'string'
+                ? payload.assignmentWarning
+                : typeof payload.assignment_warning === 'string'
+                  ? payload.assignment_warning
+                  : undefined);
             const created = await tx.aiProposal.create({
               data: {
                 boardId,
                 conversationId: targetConversationId,
+                messageId: assistantMsg.id,
                 requestedBy: userId,
                 actionType: typeCandidate as AiActionType,
                 status: AiProposalStatus.PENDING,
                 summary: redactSecrets(p.summary ?? `AI proposed ${typeCandidate}`).slice(0, 500),
+                ...(rawReason ? { reason: redactSecrets(rawReason).slice(0, 1000) } : {}),
+                ...(rawAssignmentWarning
+                  ? { assignmentWarning: redactSecrets(rawAssignmentWarning).slice(0, 1000) }
+                  : {}),
                 payloadJson: payload as Prisma.InputJsonValue,
                 ...(snapshots ? { targetSnapshotsJson: snapshots as Prisma.InputJsonValue } : {}),
                 expiresAt: new Date(Date.now() + PROPOSAL_TTL_MS),

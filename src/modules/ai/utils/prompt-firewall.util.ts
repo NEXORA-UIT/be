@@ -1,4 +1,15 @@
 import { AppError } from '../../../shared/errors/app.error.js';
+import {
+  hasActiveBypass,
+  hashPrompt,
+  recordSecurityIncident,
+} from '../../system-admin/services/security-incident.service.js';
+
+export type PromptFirewallContext = {
+  userId?: string | null;
+  workspaceId?: string | null;
+  boardId?: string | null;
+};
 
 type FirewallScanResponse = {
   risk_score?: number;
@@ -24,6 +35,7 @@ export async function assertPromptSafe(
   text: string,
   source: 'user' | 'rag' = 'user',
   fetchImpl: typeof fetch = fetch,
+  context?: PromptFirewallContext,
 ): Promise<void> {
   const baseUrl = process.env.PROMPT_FIREWALL_URL?.trim();
   if (!baseUrl) return;
@@ -76,6 +88,35 @@ export async function assertPromptSafe(
   }
 
   if (data.action === 'BLOCK') {
+    const promptHash = hashPrompt(text);
+    const bypassScope = {
+      ...(context?.workspaceId !== undefined ? { workspaceId: context.workspaceId } : {}),
+      ...(context?.boardId !== undefined ? { boardId: context.boardId } : {}),
+    };
+    if (context?.userId && (await hasActiveBypass(context.userId, promptHash, bypassScope))) {
+      console.info('[security] prompt firewall bypass approved', {
+        userId: context.userId,
+        workspaceId: context.workspaceId ?? null,
+        boardId: context.boardId ?? null,
+        source,
+        promptHash,
+      });
+      return;
+    }
+
+    const findingsText = (data.findings ?? []).slice(0, 5).join(', ');
+    await recordSecurityIncident({
+      userId: context?.userId ?? null,
+      workspaceId: context?.workspaceId ?? null,
+      boardId: context?.boardId ?? null,
+      incidentType: 'PROMPT_INJECTION',
+      severity: 'HIGH',
+      actionTaken: 'BLOCKED',
+      summary: findingsText
+        ? `Prompt injection blocked (${source}): ${findingsText}`
+        : `Prompt injection blocked (${source})`,
+      promptHash,
+    });
     throw new AppError(
       400,
       'PROMPT_INJECTION_BLOCKED',
@@ -161,9 +202,27 @@ export async function scanOutputWithFirewall(
     return fallback;
   }
 
+  const alertTriggered = Boolean(data.alertTriggered);
+  const canaryLeaked = Boolean(data.canary_leaked);
+  if (canaryLeaked) {
+    void recordSecurityIncident({
+      incidentType: 'CANARY_LEAK',
+      severity: 'CRITICAL',
+      actionTaken: 'REDACTED',
+      summary: 'Canary token leak detected in AI output and redacted',
+    });
+  } else if (alertTriggered) {
+    void recordSecurityIncident({
+      incidentType: 'OUTPUT_DLP',
+      severity: 'HIGH',
+      actionTaken: 'REDACTED',
+      summary: 'Sensitive secret pattern detected in AI output and redacted',
+    });
+  }
+
   return {
     redactedText: typeof data.redacted_text === 'string' ? data.redacted_text : text,
-    alertTriggered: Boolean(data.alertTriggered),
-    canaryLeaked: Boolean(data.canary_leaked),
+    alertTriggered,
+    canaryLeaked,
   };
 }

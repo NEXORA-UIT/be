@@ -290,6 +290,53 @@ async function createCardRow(
   return { id: card.id, cardKey: card.cardKey, title: card.title, listId };
 }
 
+export async function broadcastAiProposalUpdated(
+  boardId: string,
+  requestedBy: string,
+  payload: {
+    proposalId: string;
+    status: AiProposalStatus;
+    actionType?: string;
+    decidedBy?: string;
+    conversationId?: string | null;
+  },
+) {
+  const recipients = new Set<string>([requestedBy]);
+  try {
+    const board = await prisma.board.findUnique({
+      where: { id: boardId },
+      select: {
+        workspaceId: true,
+        memberships: {
+          where: { role: 'PM' },
+          select: { userId: true },
+        },
+      },
+    });
+    if (board) {
+      for (const m of board.memberships) recipients.add(m.userId);
+      const owners = await prisma.workspaceMembership.findMany({
+        where: { workspaceId: board.workspaceId, role: 'OWNER', endedAt: null },
+        select: { userId: true },
+      });
+      for (const o of owners) recipients.add(o.userId);
+    }
+  } catch {
+    // Fallback to requestedBy if lookup fails
+  }
+
+  for (const recipientId of recipients) {
+    emitAiProposalUpdated(recipientId, {
+      boardId,
+      proposalId: payload.proposalId,
+      status: payload.status,
+      ...(payload.actionType ? { actionType: payload.actionType } : {}),
+      ...(payload.decidedBy ? { decidedBy: payload.decidedBy } : {}),
+      ...(payload.conversationId ? { conversationId: payload.conversationId } : {}),
+    });
+  }
+}
+
 async function verifyMultiCardOcc(
   tx: Prisma.TransactionClient,
   boardId: string,
@@ -301,29 +348,63 @@ async function verifyMultiCardOcc(
     select: { id: true, updatedAt: true },
   });
   const byId = new Map(cards.map((c) => [c.id, c.updatedAt.toISOString()]));
+  const conflictedCardIds: string[] = [];
   for (const snap of snapshots) {
     const current = byId.get(snap.cardId);
     if (!current || current !== snap.updatedAt) {
-      throw new AppError(
-        409,
-        'OCC_CONFLICT',
-        `Card ${snap.cardId} has changed since this proposal was generated`,
-      );
+      conflictedCardIds.push(snap.cardId);
     }
   }
+  if (conflictedCardIds.length > 0) {
+    throw new AppError(
+      409,
+      'OCC_CONFLICT',
+      `Card(s) ${conflictedCardIds.join(', ')} have changed since this proposal was generated`,
+      { conflictedCardIds },
+    );
+  }
 }
+
+export type ListBoardProposalsOptions = {
+  status?: AiProposalStatus;
+  conversationId?: string;
+  limit?: number;
+  offset?: number;
+  cursor?: string;
+};
 
 export async function listBoardProposals(
   userId: string,
   boardId: string,
-  status?: AiProposalStatus,
+  statusOrOptions?: AiProposalStatus | ListBoardProposalsOptions,
 ) {
   await requireBoardAccess(userId, boardId);
+  const options: ListBoardProposalsOptions =
+    typeof statusOrOptions === 'string' ? { status: statusOrOptions } : (statusOrOptions ?? {});
+  const take = Math.max(1, Math.min(options.limit ?? 50, 100));
   return prisma.aiProposal.findMany({
-    where: { boardId, ...(status ? { status } : {}) },
+    where: {
+      boardId,
+      ...(options.status ? { status: options.status } : {}),
+      ...(options.conversationId ? { conversationId: options.conversationId } : {}),
+    },
     orderBy: { createdAt: 'desc' },
-    take: 50,
+    take,
+    ...(options.cursor
+      ? { cursor: { id: options.cursor }, skip: 1 }
+      : options.offset
+        ? { skip: Math.max(0, options.offset) }
+        : {}),
   });
+}
+
+export async function getBoardProposal(userId: string, boardId: string, proposalId: string) {
+  await requireBoardAccess(userId, boardId);
+  const proposal = await prisma.aiProposal.findFirst({
+    where: { id: proposalId, boardId },
+  });
+  if (!proposal) throw accessErrors.notFound('AI Proposal');
+  return proposal;
 }
 
 export async function decideProposal(
@@ -361,10 +442,11 @@ export async function decideProposal(
       data: { status: AiProposalStatus.EXPIRED },
     });
     if (expClaim.count > 0) {
-      emitAiProposalUpdated(existing.requestedBy, {
-        boardId,
+      await broadcastAiProposalUpdated(boardId, existing.requestedBy, {
         proposalId: existing.id,
         status: AiProposalStatus.EXPIRED,
+        actionType: existing.actionType,
+        conversationId: existing.conversationId,
       });
     }
     throw new AppError(410, 'PROPOSAL_EXPIRED', 'This AI proposal has expired (24h TTL exceeded)');
@@ -424,10 +506,12 @@ export async function decideProposal(
     });
 
     if (!txOut.idempotentReplay) {
-      emitAiProposalUpdated(existing.requestedBy, {
-        boardId,
+      await broadcastAiProposalUpdated(boardId, existing.requestedBy, {
         proposalId: existing.id,
         status: AiProposalStatus.REJECTED,
+        actionType: existing.actionType,
+        decidedBy: userId,
+        conversationId: existing.conversationId,
       });
     }
     return txOut;
@@ -500,14 +584,18 @@ export async function decideProposal(
         for (const item of rows) {
           created.push(await createCardRow(tx, boardId, item));
         }
-        executionResult = { cards: created };
+        executionResult = {
+          cards: created,
+          createdCount: created.length,
+          skippedCount: Math.max(0, rows.length - created.length),
+        };
         break;
       }
       case AiActionType.BREAKDOWN_CARD_TASKS: {
         const data = validated as z.infer<typeof breakdownCardTasksPayloadSchema>;
         const card = await tx.card.findFirst({
           where: { id: data.cardId, boardId, deletedAt: null },
-          select: { id: true, updatedAt: true },
+          select: { id: true, cardKey: true, title: true, updatedAt: true },
         });
         if (!card) throw accessErrors.notFound('Card');
         const last = await tx.task.aggregate({
@@ -532,7 +620,14 @@ export async function decideProposal(
           data: { updatedAt: monotonicUpdatedAt(card.updatedAt) },
         });
         logCardId = card.id;
-        executionResult = { cardId: card.id, tasks: createdTasks };
+        executionResult = {
+          cardId: card.id,
+          cardKey: card.cardKey,
+          title: card.title,
+          tasks: createdTasks,
+          createdCount: createdTasks.length,
+          skippedCount: Math.max(0, normalizedItems.length - createdTasks.length),
+        };
         break;
       }
       case AiActionType.RESCHEDULE_CARD: {
@@ -600,7 +695,7 @@ export async function decideProposal(
         if (!targetList) throw accessErrors.notFound('List');
 
         if (targetList.statusGroup === ListStatusGroup.DONE) {
-          const unmet = await tx.cardDependency.count({
+          const unmetDeps = await tx.cardDependency.findMany({
             where: {
               cardId: card.id,
               dependsOnCard: {
@@ -608,12 +703,19 @@ export async function decideProposal(
                 list: { statusGroup: { not: ListStatusGroup.DONE } },
               },
             },
+            select: {
+              dependsOnCard: {
+                select: { id: true, cardKey: true, title: true },
+              },
+            },
           });
-          if (unmet > 0) {
+          if (unmetDeps.length > 0) {
+            const blockingCards = unmetDeps.map((d) => d.dependsOnCard);
             throw new AppError(
               409,
               'DEPENDENCIES_UNSATISFIED',
               'Cannot move card to DONE while upstream dependencies are incomplete',
+              { blockingCards },
             );
           }
         }
@@ -677,11 +779,14 @@ export async function decideProposal(
         if (count !== ids.length) {
           throw accessErrors.notFound('Card');
         }
-        await tx.cardDependency.createMany({
+        const createdDeps = await tx.cardDependency.createMany({
           data: links.map((l) => ({ cardId: l.cardId, dependsOnCardId: l.dependsOnCardId })),
           skipDuplicates: true,
         });
-        executionResult = { linkedCount: links.length };
+        executionResult = {
+          linkedCount: createdDeps.count,
+          skippedCount: Math.max(0, links.length - createdDeps.count),
+        };
         break;
       }
     }
@@ -711,10 +816,12 @@ export async function decideProposal(
   });
 
   if (!txOut.idempotentReplay) {
-    emitAiProposalUpdated(existing.requestedBy, {
-      boardId,
+    await broadcastAiProposalUpdated(boardId, existing.requestedBy, {
       proposalId: existing.id,
       status: AiProposalStatus.APPROVED,
+      actionType: existing.actionType,
+      decidedBy: userId,
+      conversationId: existing.conversationId,
     });
     await emitBoardChange(boardId, 'BOARD_CHANGED').catch(() => undefined);
   }

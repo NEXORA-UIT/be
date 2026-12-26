@@ -1,6 +1,14 @@
-import { Router } from 'express';
+import { Router, type Request } from 'express';
+import { z } from 'zod';
+import { AppError } from '../../../shared/errors/app.error.js';
 import { requireAuth } from '../../auth/middlewares/require-auth.middleware.js';
 import { validateBody } from '../../../shared/middlewares/validate-body.middleware.js';
+import {
+  getBoardPlaybook,
+  PLAYBOOK_TEMPLATES,
+  updateBoardPlaybook,
+} from '../services/board-playbook.service.js';
+import { updateBoardMember } from '../services/board.service.js';
 import {
   addBoardMemberSchema,
   archiveListSchema,
@@ -8,6 +16,7 @@ import {
   createBoardSchema,
   createListSchema,
   confirmDeleteBoardSchema,
+  FUNCTIONAL_ROLES,
   reorderListSchema,
   updateBoardMemberSchema,
   updateBoardSchema,
@@ -38,6 +47,31 @@ import {
 } from '../controllers/list.controller.js';
 
 export const boardsRouter = Router();
+
+const uuidSchema = z.string().uuid();
+
+function paramUuid(request: Request, name: string): string {
+  const parsed = uuidSchema.safeParse(request.params[name]);
+  if (!parsed.success) {
+    throw new AppError(400, 'VALIDATION_ERROR', `Invalid ${name}`);
+  }
+  return parsed.data;
+}
+
+const updatePlaybookSchema = z.strictObject({
+  playbookTemplate: z.enum(PLAYBOOK_TEMPLATES).nullable().optional(),
+  playbookMarkdown: z.string().max(20_000).nullable().optional(),
+});
+
+const updateMemberProfileSchema = z
+  .strictObject({
+    functionalRole: z.enum(FUNCTIONAL_ROLES).nullable().optional(),
+    skills: z.array(z.string().trim().min(1).max(60)).max(30).optional(),
+  })
+  .refine(
+    (input) => input.functionalRole !== undefined || input.skills !== undefined,
+    'Phải có ít nhất một trường cần cập nhật',
+  );
 
 boardsRouter.post(
   '/workspaces/:id/boards',
@@ -75,10 +109,58 @@ boardsRouter.post(
   addBoardMemberController,
 );
 boardsRouter.patch(
+  '/boards/:boardId/members/:userId/profile',
+  requireAuth,
+  validateBody(updateMemberProfileSchema),
+  async (request, response, next) => {
+    try {
+      const boardId = paramUuid(request, 'boardId');
+      const userId = paramUuid(request, 'userId');
+      const data = await updateBoardMember(request.auth.userId, boardId, userId, request.body);
+      response.json({ success: true, data });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+boardsRouter.get('/boards/:boardId/playbook', requireAuth, async (request, response, next) => {
+  try {
+    const data = await getBoardPlaybook(request.auth.userId, paramUuid(request, 'boardId'));
+    response.json({ success: true, data });
+  } catch (error) {
+    next(error);
+  }
+});
+boardsRouter.put(
+  '/boards/:boardId/playbook',
+  requireAuth,
+  validateBody(updatePlaybookSchema),
+  async (request, response, next) => {
+    try {
+      const data = await updateBoardPlaybook(
+        request.auth.userId,
+        paramUuid(request, 'boardId'),
+        request.body,
+      );
+      response.json({ success: true, data });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+boardsRouter.patch(
   '/boards/:boardId/members/:userId',
   requireAuth,
   validateBody(updateBoardMemberSchema),
-  updateBoardMemberController,
+  (request, response, next) => {
+    try {
+      paramUuid(request, 'boardId');
+      paramUuid(request, 'userId');
+      updateBoardMemberController(request, response).catch(next);
+    } catch (error) {
+      next(error);
+    }
+  },
 );
 boardsRouter.delete('/boards/:id/members/:userId', requireAuth, removeBoardMemberController);
 boardsRouter.post('/boards/:id/leave', requireAuth, leaveBoardController);
