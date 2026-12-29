@@ -89,19 +89,74 @@ describe('Issue #19 OCC Decoupling, Scheduled Cleanup Jobs & Realtime Middleware
       'Sibling Card B updatedAt must NOT change when Card A is moved into listB',
     );
 
-    // 2. AI MOVE_CARD: move Card A back to listA and into listB again via AI proposal
-    const aiMoveProposal = await prisma.aiProposal.create({
+    // 2. AI MOVE_CARD: move Card A to listA, then back INTO listB (which contains sibling Card B)
+    //    AND test precision-collapse batch rebalance + concurrent MOVE_CARDs into listB!
+    const cardC = await createCard(owner.id, listB.id, { title: 'Card C (collision neighbor)' });
+    // Force precision collapse between Card B and Card C (identical float position)
+    await prisma.$executeRaw`UPDATE "Card" SET "position" = 1024 WHERE "id" = ${cardB.id}::uuid`;
+    await prisma.$executeRaw`UPDATE "Card" SET "position" = 1024 WHERE "id" = ${cardC.id}::uuid`;
+
+    const aiMoveIntoB = await prisma.aiProposal.create({
       data: {
         boardId: board.id,
         requestedBy: owner.id,
         actionType: AiActionType.MOVE_CARD,
         status: AiProposalStatus.PENDING,
-        summary: 'AI Move Card A to listA',
-        payloadJson: { cardId: cardA.id, targetListId: listA.id, position: 0 },
+        summary: 'AI Move Card A into listB between B and C',
+        payloadJson: { cardId: cardA.id, targetListId: listB.id, position: 1 },
         expiresAt: new Date(Date.now() + 60_000),
       },
     });
-    await decideProposal(owner.id, board.id, aiMoveProposal.id, { decision: 'APPROVE' });
+    await decideProposal(owner.id, board.id, aiMoveIntoB.id, { decision: 'APPROVE' });
+
+    const cardBAfterAiMove = await prisma.card.findUniqueOrThrow({ where: { id: cardB.id } });
+    assert.equal(
+      cardBAfterAiMove.updatedAt.getTime(),
+      cardBInitial.updatedAt.getTime(),
+      'Sibling Card B updatedAt must NOT change on AI MOVE_CARD batch rebalance',
+    );
+
+    // Concurrent MOVE_CARD into same destination list must serialize via List FOR UPDATE without duplicate positions
+    const cardD = await createCard(owner.id, listA.id, { title: 'Card D (concurrent 1)' });
+    const cardE = await createCard(owner.id, listA.id, { title: 'Card E (concurrent 2)' });
+    const [pD, pE] = await Promise.all([
+      prisma.aiProposal.create({
+        data: {
+          boardId: board.id,
+          requestedBy: owner.id,
+          actionType: AiActionType.MOVE_CARD,
+          status: AiProposalStatus.PENDING,
+          summary: 'Concurrent move D',
+          payloadJson: { cardId: cardD.id, targetListId: listB.id, position: 0 },
+          expiresAt: new Date(Date.now() + 60_000),
+        },
+      }),
+      prisma.aiProposal.create({
+        data: {
+          boardId: board.id,
+          requestedBy: owner.id,
+          actionType: AiActionType.MOVE_CARD,
+          status: AiProposalStatus.PENDING,
+          summary: 'Concurrent move E',
+          payloadJson: { cardId: cardE.id, targetListId: listB.id, position: 0 },
+          expiresAt: new Date(Date.now() + 60_000),
+        },
+      }),
+    ]);
+    await Promise.all([
+      decideProposal(owner.id, board.id, pD.id, { decision: 'APPROVE' }),
+      decideProposal(owner.id, board.id, pE.id, { decision: 'APPROVE' }),
+    ]);
+    const listBCards = await prisma.card.findMany({
+      where: { listId: listB.id, deletedAt: null },
+      select: { id: true, position: true },
+    });
+    const uniquePositions = new Set(listBCards.map((c) => c.position));
+    assert.equal(
+      uniquePositions.size,
+      listBCards.length,
+      'Concurrent AI MOVE_CARDs into same list must not produce duplicate positions',
+    );
 
     // 3. Now approve siblingProposal on Card B -> MUST succeed without 409 OCC_CONFLICT
     const approvedSibling = await decideProposal(owner.id, board.id, siblingProposal.id, {
@@ -132,11 +187,38 @@ describe('Issue #19 OCC Decoupling, Scheduled Cleanup Jobs & Realtime Middleware
       },
     });
 
+    const activeProposal = await prisma.aiProposal.create({
+      data: {
+        boardId: board.id,
+        requestedBy: user.id,
+        actionType: AiActionType.CREATE_CARD,
+        status: AiProposalStatus.PENDING,
+        summary: 'Active non-expired proposal',
+        payloadJson: { title: 'Active' },
+        expiresAt: new Date(Date.now() + 60 * 60_000),
+      },
+    });
+
     const expiredToken = await prisma.refreshToken.create({
       data: {
         userId: user.id,
         tokenHash: `expired-${randomUUID()}`,
         expiresAt: new Date(Date.now() - 60_000),
+      },
+    });
+    const activeToken = await prisma.refreshToken.create({
+      data: {
+        userId: user.id,
+        tokenHash: `active-${randomUUID()}`,
+        expiresAt: new Date(Date.now() + 60 * 60_000),
+      },
+    });
+    const recentlyRevokedToken = await prisma.refreshToken.create({
+      data: {
+        userId: user.id,
+        tokenHash: `recent-revoked-${randomUUID()}`,
+        expiresAt: new Date(Date.now() + 60 * 60_000),
+        revokedAt: new Date(Date.now() - 24 * 60 * 60 * 1000), // revoked 1d ago (< 7d)
       },
     });
 
@@ -154,12 +236,34 @@ describe('Issue #19 OCC Decoupling, Scheduled Cleanup Jobs & Realtime Middleware
         createdAt: oldDate,
       },
     });
+    const realOldIncident = await prisma.securityIncident.create({
+      data: {
+        userId: user.id,
+        workspaceId: ws.id,
+        boardId: board.id,
+        incidentType: 'OUTPUT_DLP',
+        severity: 'HIGH',
+        actionTaken: 'REDACTED',
+        summary: 'Real non-synthetic incident must not be pruned',
+        isSynthetic: false,
+        createdAt: oldDate,
+      },
+    });
     const oldAudit = await prisma.systemAuditLog.create({
       data: {
         actorUserId: user.id,
         action: 'OLD_TEST_ACTION',
         targetType: 'SYSTEM',
         targetId: 'default',
+        createdAt: oldDate,
+      },
+    });
+    const panicAudit = await prisma.systemAuditLog.create({
+      data: {
+        actorUserId: user.id,
+        action: 'PANIC_REVOKE_ALL_TOKENS',
+        targetType: 'SYSTEM',
+        targetId: 'global',
         createdAt: oldDate,
       },
     });
@@ -179,10 +283,16 @@ describe('Issue #19 OCC Decoupling, Scheduled Cleanup Jobs & Realtime Middleware
       where: { id: staleProposal.id },
     });
     assert.equal(updatedProposal.status, AiProposalStatus.EXPIRED);
+    assert.equal(
+      (await prisma.aiProposal.findUniqueOrThrow({ where: { id: activeProposal.id } })).status,
+      AiProposalStatus.PENDING,
+    );
 
     const tokenRes = await cleanupExpiredRefreshTokens();
     assert.ok(tokenRes.deletedCount >= 1);
     assert.equal(await prisma.refreshToken.findUnique({ where: { id: expiredToken.id } }), null);
+    assert.ok(await prisma.refreshToken.findUnique({ where: { id: activeToken.id } }));
+    assert.ok(await prisma.refreshToken.findUnique({ where: { id: recentlyRevokedToken.id } }));
 
     const pruneRes = await pruneRetentionLogs(90, 180);
     assert.equal(pruneRes.auditLogRetentionDays, 180);
@@ -190,7 +300,16 @@ describe('Issue #19 OCC Decoupling, Scheduled Cleanup Jobs & Realtime Middleware
     assert.ok(pruneRes.systemAuditLogsDeleted >= 1);
     assert.equal(await prisma.aiUsageLog.findUnique({ where: { id: oldUsage.id } }), null);
     assert.equal(await prisma.systemAuditLog.findUnique({ where: { id: oldAudit.id } }), null);
+    assert.ok(
+      await prisma.securityIncident.findUnique({ where: { id: realOldIncident.id } }),
+      'Real non-synthetic SecurityIncident must be preserved',
+    );
+    assert.ok(
+      await prisma.systemAuditLog.findUnique({ where: { id: panicAudit.id } }),
+      'Compliance-critical PANIC_REVOKE_ALL_TOKENS audit log must be preserved',
+    );
     assert.ok(await prisma.systemAuditLog.findUnique({ where: { id: recentAudit.id } }));
+    await prisma.securityIncident.delete({ where: { id: realOldIncident.id } });
   });
 
   it('bypasses realtime mutation middleware with 0 resolver/DB queries on /auth/*, /system-admin/*, /github/*, /health, and /boards/:id/ai/*', () => {

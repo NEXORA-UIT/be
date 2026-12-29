@@ -7,7 +7,7 @@ import { AppError } from '../../../shared/errors/app.error.js';
 import { requireInternalServiceKey } from '../../github/routes/index.js';
 
 const uuid = z.string().uuid();
-const limitSchema = z.coerce.number().int().min(1).max(50).default(20);
+const limitSchema = z.coerce.number().int().min(1).max(200).default(20);
 
 function boardIdParam(request: Request): string {
   const parsed = uuid.safeParse(request.params.boardId);
@@ -212,9 +212,7 @@ aiInternalBoardRouter.get(
     // Scope strictly to board-linked notes (converted to cards on this board) plus,
     // when an explicit board-member user_id is passed, that requesting user's own unconverted notes.
     // Never leak other members' personal unconverted QuickNotes.
-    const scopeOr: Record<string, unknown>[] = [
-      { convertedCard: { boardId, deletedAt: null } },
-    ];
+    const scopeOr: Record<string, unknown>[] = [{ convertedCard: { boardId, deletedAt: null } }];
     if (requestedUserId && memberIds.has(requestedUserId)) {
       scopeOr.push({ userId: requestedUserId, convertedAt: null });
     }

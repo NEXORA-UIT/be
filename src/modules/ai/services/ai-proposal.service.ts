@@ -720,9 +720,12 @@ export async function decideProposal(
           }
         }
 
+        // Serialize concurrent MOVE_CARD operations into the same destination list
+        await tx.$executeRaw`SELECT id FROM "List" WHERE id = ${targetList.id}::uuid FOR UPDATE`;
+
         const existingTargetCards = await tx.card.findMany({
           where: { listId: targetList.id, deletedAt: null, archivedAt: null, id: { not: card.id } },
-          orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
+          orderBy: [{ position: 'asc' }, { id: 'asc' }],
           select: { id: true, position: true },
         });
         const targetIndex =
@@ -744,25 +747,37 @@ export async function decideProposal(
         } else {
           const prevCard = existingTargetCards[targetIndex - 1]!;
           const nextCard = existingTargetCards[targetIndex]!;
-          if (Math.abs(nextCard.position - prevCard.position) > 1e-6) {
-            movedPosition = (prevCard.position + nextCard.position) / 2;
+          const mid = (prevCard.position + nextCard.position) / 2;
+          if (mid > prevCard.position && mid < nextCard.position) {
+            movedPosition = mid;
           } else {
-            // Precision collapsed: rebalance sibling positions via raw SQL WITHOUT bumping sibling updatedAt
-            // so pending proposals referencing sibling cards do not suffer false-positive 409 OCC_CONFLICT.
-            for (let idx = 0; idx < existingTargetCards.length; idx++) {
-              const sibling = existingTargetCards[idx]!;
+            // Precision collapsed: batch-rebalance sibling positions in a SINGLE SQL statement
+            // WITHOUT bumping sibling updatedAt so pending proposals referencing siblings never hit 409 OCC_CONFLICT.
+            const valueTuples = existingTargetCards.map((sibling, idx) => {
               const slot = idx < targetIndex ? idx + 1 : idx + 2;
-              const normalizedPos = slot * 1024;
-              await tx.$executeRaw`UPDATE "Card" SET "position" = ${normalizedPos} WHERE "id" = ${sibling.id}::uuid`;
-            }
+              return Prisma.sql`(${sibling.id}::uuid, ${slot * 1024}::double precision)`;
+            });
+            await tx.$executeRaw`
+              UPDATE "Card" AS c
+              SET "position" = v.pos
+              FROM (VALUES ${Prisma.join(valueTuples)}) AS v(id, pos)
+              WHERE c."id" = v.id
+            `;
             movedPosition = (targetIndex + 1) * 1024;
           }
         }
 
-        await tx.card.update({
-          where: { id: card.id },
+        const movedResult = await tx.card.updateMany({
+          where: { id: card.id, updatedAt: card.updatedAt, deletedAt: null },
           data: { listId: targetList.id, position: movedPosition, updatedAt: nextUpdatedAt },
         });
+        if (movedResult.count !== 1) {
+          throw new AppError(
+            409,
+            'OCC_CONFLICT',
+            `Card ${card.id} was modified concurrently during MOVE_CARD`,
+          );
+        }
 
         logCardId = card.id;
         executionResult = {
