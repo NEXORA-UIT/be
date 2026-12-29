@@ -93,7 +93,10 @@ export async function enforcePanicRevokeRateLimit(
         arguments: [String(PANIC_REVOKE_WINDOW_SECONDS)],
       });
       const count = Number(rawCount);
-      if (Number.isFinite(count) && count > PANIC_REVOKE_MAX_REQUESTS) {
+      if (!Number.isFinite(count)) {
+        throw new Error(`Unexpected non-numeric Redis rate limit count: ${String(rawCount)}`);
+      }
+      if (count > PANIC_REVOKE_MAX_REQUESTS) {
         throw new AppError(429, 'RATE_LIMIT_EXCEEDED', 'Too many panic-revoke requests');
       }
       return;

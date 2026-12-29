@@ -38,12 +38,17 @@ try {
     forceTimer.unref();
 
     try {
-      // Initiate HTTP close first (stops accepting new connections) without awaiting yet,
-      // then close WS/Socket.IO & idle connections so active sockets do not deadlock httpServer.close().
+      // 1. Stop accepting new HTTP connections and close realtime servers (bounded to 3s)
       const httpClosed = new Promise<void>((resolve) => {
         httpServer.close(() => resolve());
       });
-      await Promise.allSettled([closeRealtimeWebSocket(), realtime.close()]);
+      await Promise.race([
+        Promise.allSettled([closeRealtimeWebSocket(), realtime.close()]),
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 3_000);
+          t.unref();
+        }),
+      ]);
       httpServer.closeIdleConnections?.();
       await Promise.race([
         httpClosed,
@@ -54,18 +59,31 @@ try {
       ]);
       httpServer.closeAllConnections?.();
 
+      // 2. Drain BullMQ workers BEFORE closing Redis/Prisma (workers.close() already closes queues)
+      let hadError = false;
+      try {
+        if (workers) {
+          await workers.close();
+        } else {
+          await closeQueues();
+        }
+      } catch (workerErr) {
+        hadError = true;
+        console.error('Error closing workers/queues during shutdown:', workerErr);
+      }
+
+      // 3. Disconnect Redis and Prisma only after workers have drained
       const results = await Promise.allSettled([
-        workers?.close(),
-        closeQueues(),
         redis.isOpen ? redis.quit() : Promise.resolve(),
         prisma.$disconnect(),
       ]);
       const failed = results.filter((r) => r.status === 'rejected');
       if (failed.length > 0) {
-        console.error('Errors during graceful shutdown:', failed);
+        hadError = true;
+        console.error('Errors closing Redis/Prisma during shutdown:', failed);
       }
       clearTimeout(forceTimer);
-      process.exit(failed.length > 0 ? 1 : 0);
+      process.exit(hadError ? 1 : 0);
     } catch (err) {
       console.error('Error during graceful shutdown:', err);
       clearTimeout(forceTimer);

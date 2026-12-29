@@ -12,7 +12,8 @@ export const app = express();
 app.set('trust proxy', 1);
 
 export function parseAllowedOrigins(
-  rawOrigins: string | undefined = process.env.CORS_ORIGINS ?? process.env.FRONTEND_URL,
+  rawOrigins: string | undefined = process.env.CORS_ORIGINS?.trim() ||
+    process.env.FRONTEND_URL?.trim(),
   nodeEnv: string | undefined = process.env.NODE_ENV,
 ): string[] {
   const isProd = nodeEnv === 'production';
@@ -26,6 +27,11 @@ export function parseAllowedOrigins(
   if (origins.includes('*')) {
     throw new Error(
       'CORS_ORIGINS cannot contain wildcard "*" when credentials: true is enabled; specify explicit origins.',
+    );
+  }
+  if (isProd && origins.length === 0) {
+    console.warn(
+      '[cors] Neither CORS_ORIGINS nor FRONTEND_URL is set in production; cross-origin browser requests will be rejected.',
     );
   }
   return origins;
@@ -82,7 +88,7 @@ const globalApiRateLimiter = rateLimit({
     process.env.NODE_ENV === 'test' ||
     process.env.DISABLE_GLOBAL_RATE_LIMIT?.toLowerCase() === 'true' ||
     request.path.startsWith('/internal/') ||
-    request.path.startsWith('/github/webhooks'),
+    request.path === '/github/webhooks',
   message: {
     success: false,
     error: {

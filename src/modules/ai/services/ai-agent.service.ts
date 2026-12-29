@@ -492,7 +492,7 @@ export async function streamAgentChat(
       const totalTokens =
         typeof usage?.total_tokens === 'number' &&
         Number.isFinite(usage.total_tokens) &&
-        usage.total_tokens >= promptTokens + completionTokens
+        usage.total_tokens >= promptTokens + completionTokens + thoughtsTokens
           ? Math.round(usage.total_tokens)
           : promptTokens + completionTokens + thoughtsTokens;
       const provider =
@@ -657,7 +657,7 @@ export async function streamAgentChat(
     console.error('[ai] streamAgentChat interrupted', {
       boardId,
       userId,
-      error: error instanceof Error ? error.message : String(error),
+      error: redactSecrets(error instanceof Error ? error.message : String(error)),
     });
     if (!abortController.signal.aborted) {
       writeSse(response, 'error', {

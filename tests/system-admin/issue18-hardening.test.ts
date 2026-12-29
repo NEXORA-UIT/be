@@ -404,7 +404,7 @@ describe('Issue #18 Hardening, Audit Logs, DLP Attribution, Pricing & SSE Commit
         'Must NOT emit SSE delta or done when DB transaction fails',
       );
 
-      // 2. Normal commit with real usage -> emits `done` after commit & persists isEstimated=false
+      // 2. Normal commit with real usage (including thoughts_tokens) -> emits `done` after commit & persists isEstimated=false
       const okRes = createFakeSseResponse();
       await streamAgentChat(
         actor.id,
@@ -413,9 +413,15 @@ describe('Issue #18 Hardening, Audit Logs, DLP Attribution, Pricing & SSE Commit
         okRes.res,
         makeStreamFetch({
           answer: 'Hello world',
-          provider: 'openai',
-          model: 'gpt-4.1-mini',
-          usage: { prompt_tokens: 500, completion_tokens: 250, is_estimated: false },
+          provider: 'gemini',
+          model: 'gemini-2.5-flash',
+          usage: {
+            prompt_tokens: 500,
+            completion_tokens: 250,
+            thoughts_tokens: 100,
+            total_tokens: 750, // intentionally below prompt+completion+thoughts to verify floor
+            is_estimated: false,
+          },
         }),
       );
 
@@ -424,11 +430,19 @@ describe('Issue #18 Hardening, Audit Logs, DLP Attribution, Pricing & SSE Commit
       assert.ok(doneEvent, 'Expected SSE done event after DB commit');
       const doneData = doneEvent.data as {
         conversationId?: string;
-        usage?: { prompt_tokens: number; completion_tokens: number; is_estimated: boolean };
+        usage?: {
+          prompt_tokens: number;
+          completion_tokens: number;
+          thoughts_tokens?: number;
+          total_tokens: number;
+          is_estimated: boolean;
+        };
       };
       assert.ok(doneData.conversationId);
       assert.equal(doneData.usage?.prompt_tokens, 500);
       assert.equal(doneData.usage?.completion_tokens, 250);
+      assert.equal(doneData.usage?.thoughts_tokens, 100);
+      assert.equal(doneData.usage?.total_tokens, 850);
       assert.equal(doneData.usage?.is_estimated, false);
 
       const usageRow = await prisma.aiUsageLog.findFirst({
@@ -441,7 +455,7 @@ describe('Issue #18 Hardening, Audit Logs, DLP Attribution, Pricing & SSE Commit
       assert.equal(usageRow.completionTokens, 250);
       assert.equal(
         usageRow.estimatedCostUsd,
-        estimateLlmCostUsd('openai', 'gpt-4.1-mini', 500, 250),
+        estimateLlmCostUsd('gemini', 'gemini-2.5-flash', 500, 250, 100),
       );
     } finally {
       if (prevKey === undefined) delete process.env.AI_SERVICE_API_KEY;
