@@ -735,35 +735,63 @@ export async function decideProposal(
           }
         }
 
+        // Serialize concurrent MOVE_CARD operations into the same destination list
+        await tx.$executeRaw`SELECT id FROM "List" WHERE id = ${targetList.id}::uuid FOR UPDATE`;
+
         const existingTargetCards = await tx.card.findMany({
           where: { listId: targetList.id, deletedAt: null, archivedAt: null, id: { not: card.id } },
-          orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
-          select: { id: true },
+          orderBy: [{ position: 'asc' }, { id: 'asc' }],
+          select: { id: true, position: true },
         });
-        const orderedIds = existingTargetCards.map((c) => c.id);
         const targetIndex =
           data.position !== undefined
-            ? Math.max(0, Math.min(Math.trunc(data.position), orderedIds.length))
-            : orderedIds.length;
-        orderedIds.splice(targetIndex, 0, card.id);
+            ? Math.max(0, Math.min(Math.trunc(data.position), existingTargetCards.length))
+            : existingTargetCards.length;
 
         const nextUpdatedAt = monotonicUpdatedAt(card.updatedAt);
-        let movedPosition = (targetIndex + 1) * 1024;
-        for (let idx = 0; idx < orderedIds.length; idx++) {
-          const cid = orderedIds[idx];
-          const normalizedPos = (idx + 1) * 1024;
-          if (cid === card.id) {
-            movedPosition = normalizedPos;
-            await tx.card.update({
-              where: { id: cid },
-              data: { listId: targetList.id, position: normalizedPos, updatedAt: nextUpdatedAt },
-            });
+        let movedPosition: number;
+        const firstCard = existingTargetCards[0];
+        const lastCard = existingTargetCards[existingTargetCards.length - 1];
+        if (!firstCard || !lastCard) {
+          movedPosition = 1024;
+        } else if (targetIndex === 0) {
+          const firstPos = firstCard.position;
+          movedPosition = firstPos > 1 ? firstPos / 2 : firstPos - 1024;
+        } else if (targetIndex >= existingTargetCards.length) {
+          movedPosition = lastCard.position + 1024;
+        } else {
+          const prevCard = existingTargetCards[targetIndex - 1]!;
+          const nextCard = existingTargetCards[targetIndex]!;
+          const mid = (prevCard.position + nextCard.position) / 2;
+          if (mid > prevCard.position && mid < nextCard.position) {
+            movedPosition = mid;
           } else {
-            await tx.card.update({
-              where: { id: cid },
-              data: { position: normalizedPos },
+            // Precision collapsed: batch-rebalance sibling positions in a SINGLE SQL statement
+            // WITHOUT bumping sibling updatedAt so pending proposals referencing siblings never hit 409 OCC_CONFLICT.
+            const valueTuples = existingTargetCards.map((sibling, idx) => {
+              const slot = idx < targetIndex ? idx + 1 : idx + 2;
+              return Prisma.sql`(${sibling.id}::uuid, ${slot * 1024}::double precision)`;
             });
+            await tx.$executeRaw`
+              UPDATE "Card" AS c
+              SET "position" = v.pos
+              FROM (VALUES ${Prisma.join(valueTuples)}) AS v(id, pos)
+              WHERE c."id" = v.id
+            `;
+            movedPosition = (targetIndex + 1) * 1024;
           }
+        }
+
+        const movedResult = await tx.card.updateMany({
+          where: { id: card.id, updatedAt: card.updatedAt, deletedAt: null },
+          data: { listId: targetList.id, position: movedPosition, updatedAt: nextUpdatedAt },
+        });
+        if (movedResult.count !== 1) {
+          throw new AppError(
+            409,
+            'OCC_CONFLICT',
+            `Card ${card.id} was modified concurrently during MOVE_CARD`,
+          );
         }
 
         logCardId = card.id;
