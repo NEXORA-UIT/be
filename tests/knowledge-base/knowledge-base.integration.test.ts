@@ -67,31 +67,45 @@ describe('Knowledge Base module (be#10)', () => {
           /name="processing_generation"\r\n\r\n([0-9a-f-]{36})/i,
         );
         const stubDocId = docIdMatch?.[1] ?? randomUUID();
+        const hasReclaim = /name="reclaim"\r\n\r\ntrue/i.test(lastUploadBodyText);
         prisma.knowledgeDocument
-          .update({
+          .findUnique({
             where: { id: stubDocId },
-            data: {
-              metadata: {
-                model_id: 'gemini-embedding-001',
-                dimension: 1024,
-                chunking_version: '2.0.0',
-              },
-            },
+            select: { status: true },
           })
-          .then(
-            () => {
-              res.status(201).json({
-                document_id: stubDocId,
-                status: 'READY',
-                chunk_count: 5,
-                total_tokens: 420,
-                processing_generation: genMatch?.[1] ?? null,
+          .then((existing) => {
+            if (existing?.status === DocumentStatus.PROCESSING && !hasReclaim) {
+              res.status(409).json({
+                detail:
+                  `Document ${stubDocId} is currently in PROCESSING status. ` +
+                  'Pass reclaim=True to take ownership.',
               });
-            },
-            () => {
-              res.status(500).json({ detail: 'stub metadata write failed' });
-            },
-          );
+              return;
+            }
+            return prisma.knowledgeDocument
+              .update({
+                where: { id: stubDocId },
+                data: {
+                  metadata: {
+                    model_id: 'gemini-embedding-001',
+                    dimension: 1024,
+                    chunking_version: '2.0.0',
+                  },
+                },
+              })
+              .then(() => {
+                res.status(201).json({
+                  document_id: stubDocId,
+                  status: 'READY',
+                  chunk_count: 5,
+                  total_tokens: 420,
+                  processing_generation: genMatch?.[1] ?? null,
+                });
+              });
+          })
+          .catch(() => {
+            res.status(500).json({ detail: 'stub metadata write failed' });
+          });
       });
     });
 

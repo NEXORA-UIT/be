@@ -158,7 +158,7 @@ export async function uploadKnowledgeDocument(
       mimeType: validated.mimeType,
       fileSize: BigInt(file.buffer.byteLength),
       checksum,
-      status: DocumentStatus.PROCESSING,
+      status: DocumentStatus.PENDING,
       processingGeneration,
       chunkCount: 0,
       metadata: {},
