@@ -536,11 +536,23 @@ describe('Card Core REST flows', () => {
       updatedAt: reordering.updatedAt,
     });
     assert.equal(reordered.status, 200, JSON.stringify(reordered.body));
-    const staleSiblingUpdate = await call(`/cards/${moving.id}`, 'PATCH', owner.accessToken, {
-      title: 'Stale after sibling reorder',
+    // Issue #19: sibling position reorder must NOT bump sibling updatedAt (decoupled from OCC)
+    const siblingUpdateAfterReorder = await call(
+      `/cards/${moving.id}`,
+      'PATCH',
+      owner.accessToken,
+      {
+        title: 'Updated after sibling reorder',
+        updatedAt: moving.updatedAt,
+      },
+    );
+    assert.equal(siblingUpdateAfterReorder.status, 200);
+    // A subsequent stale update using the old updatedAt MUST still fail with 409 OCC conflict
+    const staleSelfUpdate = await call(`/cards/${moving.id}`, 'PATCH', owner.accessToken, {
+      title: 'Stale after own update',
       updatedAt: moving.updatedAt,
     });
-    assert.equal(staleSiblingUpdate.status, 409);
+    assert.equal(staleSelfUpdate.status, 409);
     const orderedCards = await prisma.card.findMany({
       where: { listId: todoList.id, deletedAt: null, archivedAt: null },
       orderBy: [{ position: 'asc' }, { id: 'asc' }],

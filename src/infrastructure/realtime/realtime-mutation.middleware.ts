@@ -32,7 +32,8 @@ export function createWorkspaceIdResolver(
     if (
       segments[0] === 'boards' &&
       segments[1] &&
-      (segments.length === 2 || ['archive', 'unarchive', 'pm', 'members'].includes(segments[2] ?? ''))
+      (segments.length === 2 ||
+        ['archive', 'unarchive', 'pm', 'members'].includes(segments[2] ?? ''))
     ) {
       return findBoardWorkspaceId(segments[1]);
     }
@@ -185,6 +186,20 @@ function realtimeChangeForMutation(method: string, path: string) {
   return 'BOARD_CHANGED';
 }
 
+const TRACKED_REALTIME_RESOURCES = new Set([
+  'boards',
+  'lists',
+  'cards',
+  'comments',
+  'attachments',
+  'tasks',
+  'labels',
+  'dependencies',
+  'quick-notes',
+  'workspaces',
+  'notifications',
+]);
+
 export function createRealtimeMutationMiddleware(
   dependencies: RealtimeMutationDependencies = defaultDependencies,
 ) {
@@ -194,6 +209,17 @@ export function createRealtimeMutationMiddleware(
     const path = request.path;
     const segments = path.split('/').filter(Boolean);
     const [resource, id, subresource, memberId] = segments;
+
+    // Skip routes that never trigger board/workspace/user realtime broadcasts
+    // (e.g., /auth/*, /system-admin/*, /github/*, /health) to avoid needless DB queries.
+    if (!resource || !TRACKED_REALTIME_RESOURCES.has(resource)) {
+      return next();
+    }
+    // Skip AI chat/streaming routes under /boards/:boardId/ai/* (AI proposals emit explicitly)
+    if (resource === 'boards' && subresource === 'ai') {
+      return next();
+    }
+
     const isBoardDelete = resource === 'boards' && request.method === 'DELETE' && id;
     const isBoardArchive =
       resource === 'boards' && subresource === 'archive' && request.method === 'PATCH' && id;
@@ -214,19 +240,35 @@ export function createRealtimeMutationMiddleware(
     const isWorkspaceArchive =
       resource === 'workspaces' && subresource === 'archive' && request.method === 'PATCH' && id;
 
+    const needsBoardId = resource !== 'notifications';
+    const needsWorkspaceId =
+      resource === 'workspaces' ||
+      (resource === 'boards' &&
+        Boolean(id) &&
+        (segments.length === 2 ||
+          ['archive', 'unarchive', 'pm', 'members'].includes(subresource ?? '')));
+    const needsBoardPmUsers =
+      resource === 'boards' && Boolean(id) && subresource === 'pm' && request.method === 'PATCH';
+
     void Promise.all([
-      dependencies.resolveBoardId(path, request).catch((error: unknown) => {
-        console.error('Unable to capture Board context for realtime mutation:', error);
-        return undefined;
-      }),
-      dependencies.resolveWorkspaceId(path).catch((error: unknown) => {
-        console.error('Unable to capture Workspace context for realtime mutation:', error);
-        return undefined;
-      }),
-      dependencies.resolveBoardPmUsers(path, request).catch((error: unknown) => {
-        console.error('Unable to capture previous Board PM for realtime mutation:', error);
-        return [];
-      }),
+      needsBoardId
+        ? dependencies.resolveBoardId(path, request).catch((error: unknown) => {
+            console.error('Unable to capture Board context for realtime mutation:', error);
+            return undefined;
+          })
+        : Promise.resolve(undefined),
+      needsWorkspaceId
+        ? dependencies.resolveWorkspaceId(path).catch((error: unknown) => {
+            console.error('Unable to capture Workspace context for realtime mutation:', error);
+            return undefined;
+          })
+        : Promise.resolve(undefined),
+      needsBoardPmUsers
+        ? dependencies.resolveBoardPmUsers(path, request).catch((error: unknown) => {
+            console.error('Unable to capture previous Board PM for realtime mutation:', error);
+            return [];
+          })
+        : Promise.resolve<string[]>([]),
     ]).then(([boardId, workspaceId, boardPmUserIds]) => {
       response.once('finish', () => {
         if (response.statusCode < 200 || response.statusCode >= 300 || !request.auth?.userId) {

@@ -723,33 +723,46 @@ export async function decideProposal(
         const existingTargetCards = await tx.card.findMany({
           where: { listId: targetList.id, deletedAt: null, archivedAt: null, id: { not: card.id } },
           orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
-          select: { id: true },
+          select: { id: true, position: true },
         });
-        const orderedIds = existingTargetCards.map((c) => c.id);
         const targetIndex =
           data.position !== undefined
-            ? Math.max(0, Math.min(Math.trunc(data.position), orderedIds.length))
-            : orderedIds.length;
-        orderedIds.splice(targetIndex, 0, card.id);
+            ? Math.max(0, Math.min(Math.trunc(data.position), existingTargetCards.length))
+            : existingTargetCards.length;
 
         const nextUpdatedAt = monotonicUpdatedAt(card.updatedAt);
-        let movedPosition = (targetIndex + 1) * 1024;
-        for (let idx = 0; idx < orderedIds.length; idx++) {
-          const cid = orderedIds[idx];
-          const normalizedPos = (idx + 1) * 1024;
-          if (cid === card.id) {
-            movedPosition = normalizedPos;
-            await tx.card.update({
-              where: { id: cid },
-              data: { listId: targetList.id, position: normalizedPos, updatedAt: nextUpdatedAt },
-            });
+        let movedPosition: number;
+        const firstCard = existingTargetCards[0];
+        const lastCard = existingTargetCards[existingTargetCards.length - 1];
+        if (!firstCard || !lastCard) {
+          movedPosition = 1024;
+        } else if (targetIndex === 0) {
+          const firstPos = firstCard.position;
+          movedPosition = firstPos > 1 ? firstPos / 2 : firstPos - 1024;
+        } else if (targetIndex >= existingTargetCards.length) {
+          movedPosition = lastCard.position + 1024;
+        } else {
+          const prevCard = existingTargetCards[targetIndex - 1]!;
+          const nextCard = existingTargetCards[targetIndex]!;
+          if (Math.abs(nextCard.position - prevCard.position) > 1e-6) {
+            movedPosition = (prevCard.position + nextCard.position) / 2;
           } else {
-            await tx.card.update({
-              where: { id: cid },
-              data: { position: normalizedPos },
-            });
+            // Precision collapsed: rebalance sibling positions via raw SQL WITHOUT bumping sibling updatedAt
+            // so pending proposals referencing sibling cards do not suffer false-positive 409 OCC_CONFLICT.
+            for (let idx = 0; idx < existingTargetCards.length; idx++) {
+              const sibling = existingTargetCards[idx]!;
+              const slot = idx < targetIndex ? idx + 1 : idx + 2;
+              const normalizedPos = slot * 1024;
+              await tx.$executeRaw`UPDATE "Card" SET "position" = ${normalizedPos} WHERE "id" = ${sibling.id}::uuid`;
+            }
+            movedPosition = (targetIndex + 1) * 1024;
           }
         }
+
+        await tx.card.update({
+          where: { id: card.id },
+          data: { listId: targetList.id, position: movedPosition, updatedAt: nextUpdatedAt },
+        });
 
         logCardId = card.id;
         executionResult = {
