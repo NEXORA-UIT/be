@@ -94,10 +94,9 @@ async function rewritePositions(
   for (const [index, card] of cards.entries()) {
     const position = (index + 1) * POSITION_STEP;
     if (card.position !== position) {
-      await transaction.card.update({
-        where: { id: card.id },
-        data: { position, updatedAt: nextMonotonicTimestamp(card.updatedAt) },
-      });
+      // Update position via raw SQL without bumping updatedAt so sibling cards
+      // do not trigger false-positive 409 OCC_CONFLICT on pending AI proposals.
+      await transaction.$executeRaw`UPDATE "Card" SET "position" = ${position} WHERE "id" = ${card.id}::uuid`;
     }
   }
 }
