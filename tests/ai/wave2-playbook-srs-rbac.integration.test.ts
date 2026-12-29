@@ -118,15 +118,47 @@ test('Wave 2: Playbook CRUD, Functional Role RBAC, SRS-to-Board HITL, Firewall &
 
     // 3. SRS-to-Board HITL generates PENDING proposals (NOT direct cards)
     const beforePlanMs = Date.now();
-    const plan = await generateSrsSprintPlan(owner.id, board.id, {
-      goal: 'Wave 2 MVP',
-      srsText: [
-        '- Build REST API for OAuth login and DB migration',
-        '- Create React dashboard modal UI component',
-        '- Write QA integration tests for RBAC enforcement',
-        '- Configure Kubernetes CI/CD deployment pipeline',
-      ].join('\n'),
-    });
+    const plan = await generateSrsSprintPlan(
+      owner.id,
+      board.id,
+      {
+        goal: 'Wave 2 MVP',
+        srsText: [
+          '- Build REST API for OAuth login and DB migration',
+          '- Create React dashboard modal UI component',
+          '- Write QA integration tests for RBAC enforcement',
+          '- Configure Kubernetes CI/CD deployment pipeline',
+        ].join('\n'),
+      },
+      {
+        llmClient: async () => [
+          {
+            title: 'Build REST API for OAuth login and DB migration',
+            description: 'Implement OAuth login endpoint and Prisma migration',
+            role: 'BE_DEV',
+            priority: 'HIGH',
+          },
+          {
+            title: 'Create React dashboard modal UI component',
+            description: 'Build responsive modal UI in React',
+            role: 'FE_DEV',
+            priority: 'MEDIUM',
+          },
+          {
+            title: 'Write QA integration tests for RBAC enforcement',
+            description: 'Add Playwright and integration RBAC tests',
+            role: 'QA_TESTER',
+            priority: 'MEDIUM',
+          },
+          {
+            title: 'Configure Kubernetes CI/CD deployment pipeline',
+            description: 'Set up Kubernetes deployment workflow',
+            role: 'DEVOPS',
+            priority: 'MEDIUM',
+          },
+        ],
+      },
+    );
 
     assert.equal(plan.proposals.length, 4);
     assert.equal(plan.proposals[0].status, 'PENDING');
@@ -282,14 +314,11 @@ test('Wave 2: Playbook CRUD, Functional Role RBAC, SRS-to-Board HITL, Firewall &
       assert.equal(memberSrsRes.status, 403);
 
       // Unified PATCH /boards/:boardId/members/:userId supports functionalRole
-      const unifiedRes = await fetch(
-        `${baseUrl}/api/v1/boards/${board.id}/members/${beDev.id}`,
-        {
-          method: 'PATCH',
-          headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ functionalRole: 'DEVOPS', skills: ['Docker', 'K8s'] }),
-        },
-      );
+      const unifiedRes = await fetch(`${baseUrl}/api/v1/boards/${board.id}/members/${beDev.id}`, {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ functionalRole: 'DEVOPS', skills: ['Docker', 'K8s'] }),
+      });
       assert.equal(unifiedRes.status, 200);
       const unifiedBody = (await unifiedRes.json()) as {
         success: boolean;

@@ -27,6 +27,8 @@ export type MaskedWorkspaceLlmConfig = {
   fallbackModelName: string | null;
   maskedApiKey: string;
   keyLast4: string;
+  maskedFallbackApiKey: string | null;
+  fallbackKeyLast4: string | null;
   keyVersion: number;
   isEnabled: boolean;
   lastTestedAt: string | null;
@@ -41,10 +43,14 @@ export type UpsertWorkspaceLlmConfigInput = {
   modelName?: string | null;
   fallbackModelName?: string | null;
   apiKey?: string;
+  fallbackApiKey?: string | null;
   isEnabled?: boolean;
 };
 
+export type LlmKeyTestTarget = 'primary' | 'fallback';
+
 export type LlmKeyTestResult = {
+  target: LlmKeyTestTarget;
   provider: LlmProvider;
   endpoint: string;
   ok: boolean;
@@ -83,6 +89,7 @@ function toMaskedDto(row: {
   modelName: string | null;
   fallbackModelName: string | null;
   keyLast4: string;
+  fallbackKeyLast4?: string | null;
   keyVersion: number;
   isEnabled: boolean;
   lastTestedAt: Date | null;
@@ -98,6 +105,8 @@ function toMaskedDto(row: {
     fallbackModelName: row.fallbackModelName,
     maskedApiKey: maskKeyLast4(row.keyLast4),
     keyLast4: row.keyLast4,
+    maskedFallbackApiKey: row.fallbackKeyLast4 ? maskKeyLast4(row.fallbackKeyLast4) : null,
+    fallbackKeyLast4: row.fallbackKeyLast4 ?? null,
     keyVersion: row.keyVersion,
     isEnabled: row.isEnabled,
     lastTestedAt: row.lastTestedAt ? row.lastTestedAt.toISOString() : null,
@@ -155,23 +164,48 @@ export async function upsertWorkspaceLlmConfig(
   if (existing) {
     const rotatingKey = Boolean(input.apiKey && input.apiKey.trim());
     const trimmedKey = rotatingKey ? input.apiKey!.trim() : null;
+    const nextFallbackProvider = input.fallbackProvider ?? null;
+    const fallbackProviderChanged = nextFallbackProvider !== existing.fallbackProvider;
+    const trimmedFallbackKey =
+      input.fallbackApiKey === null ||
+      nextFallbackProvider === null ||
+      (fallbackProviderChanged && !input.fallbackApiKey?.trim())
+        ? null
+        : typeof input.fallbackApiKey === 'string' && input.fallbackApiKey.trim()
+          ? input.fallbackApiKey.trim()
+          : undefined;
+    const rotatedFallbackKey = typeof trimmedFallbackKey === 'string';
+    const clearedFallbackKey =
+      trimmedFallbackKey === null && Boolean(existing.encryptedFallbackApiKey);
+    const shouldBumpVersion = Boolean(trimmedKey) || rotatedFallbackKey || clearedFallbackKey;
     const updated = await prisma.$transaction(async (tx) => {
       const row = await tx.workspaceLlmConfig.update({
         where: { workspaceId },
         data: {
           provider: input.provider,
-          fallbackProvider: input.fallbackProvider ?? null,
+          fallbackProvider: nextFallbackProvider,
           modelName: input.modelName?.trim() || null,
-          fallbackModelName: input.fallbackModelName?.trim() || null,
+          fallbackModelName: nextFallbackProvider ? input.fallbackModelName?.trim() || null : null,
           isEnabled: input.isEnabled ?? existing.isEnabled,
           updatedBy: actorUserId,
+          ...(shouldBumpVersion ? { keyVersion: { increment: 1 } } : {}),
           ...(trimmedKey
             ? {
                 encryptedApiKey: encryptSecret(trimmedKey),
                 keyLast4: extractLast4(trimmedKey),
-                keyVersion: { increment: 1 },
               }
             : {}),
+          ...(trimmedFallbackKey === null
+            ? {
+                encryptedFallbackApiKey: null,
+                fallbackKeyLast4: null,
+              }
+            : trimmedFallbackKey !== undefined
+              ? {
+                  encryptedFallbackApiKey: encryptSecret(trimmedFallbackKey),
+                  fallbackKeyLast4: extractLast4(trimmedFallbackKey),
+                }
+              : {}),
         },
       });
       await tx.systemAuditLog.create({
@@ -185,6 +219,8 @@ export async function upsertWorkspaceLlmConfig(
             fallbackProvider: row.fallbackProvider,
             keyVersion: row.keyVersion,
             rotatedKey: rotatingKey,
+            rotatedFallbackKey,
+            clearedFallbackKey,
             isEnabled: row.isEnabled,
           },
         },
@@ -195,6 +231,11 @@ export async function upsertWorkspaceLlmConfig(
   }
 
   const trimmedKey = input.apiKey!.trim();
+  const hasFallbackProvider = Boolean(input.fallbackProvider);
+  const trimmedFallbackKey =
+    hasFallbackProvider && typeof input.fallbackApiKey === 'string' && input.fallbackApiKey.trim()
+      ? input.fallbackApiKey.trim()
+      : null;
   const created = await prisma.$transaction(async (tx) => {
     const row = await tx.workspaceLlmConfig.create({
       data: {
@@ -202,9 +243,11 @@ export async function upsertWorkspaceLlmConfig(
         provider: input.provider,
         fallbackProvider: input.fallbackProvider ?? null,
         modelName: input.modelName?.trim() || null,
-        fallbackModelName: input.fallbackModelName?.trim() || null,
+        fallbackModelName: hasFallbackProvider ? input.fallbackModelName?.trim() || null : null,
         encryptedApiKey: encryptSecret(trimmedKey),
         keyLast4: extractLast4(trimmedKey),
+        encryptedFallbackApiKey: trimmedFallbackKey ? encryptSecret(trimmedFallbackKey) : null,
+        fallbackKeyLast4: trimmedFallbackKey ? extractLast4(trimmedFallbackKey) : null,
         keyVersion: 1,
         isEnabled: input.isEnabled ?? true,
         updatedBy: actorUserId,
@@ -260,6 +303,7 @@ export async function resolveWorkspaceLlmKeyForRuntime(workspaceId: string): Pro
   modelName: string | null;
   fallbackModelName: string | null;
   apiKey: string;
+  fallbackApiKey: string | null;
 } | null> {
   // Global AI Kill-Switch ALWAYS overrides Workspace BYOK
   await assertAiEnabled();
@@ -277,12 +321,14 @@ export async function resolveWorkspaceLlmKeyForRuntime(workspaceId: string): Pro
     modelName: row.modelName,
     fallbackModelName: row.fallbackModelName,
     apiKey: decryptSecret(row.encryptedApiKey),
+    fallbackApiKey: row.encryptedFallbackApiKey ? decryptSecret(row.encryptedFallbackApiKey) : null,
   };
 }
 
 export async function testWorkspaceLlmKey(
   workspaceId: string,
   options: {
+    target?: LlmKeyTestTarget;
     provider?: LlmProvider;
     apiKey?: string;
     fetchImpl?: typeof fetch;
@@ -291,24 +337,53 @@ export async function testWorkspaceLlmKey(
   // Enforce Global AI Kill-Switch on live BYOK key verification
   await assertAiEnabled();
 
+  const target: LlmKeyTestTarget = options.target ?? 'primary';
   const existing = await prisma.workspaceLlmConfig.findUnique({
     where: { workspaceId },
   });
 
-  const provider = options.provider ?? (existing?.provider as LlmProvider | undefined);
+  const storedProviderForTarget = (
+    target === 'fallback' ? existing?.fallbackProvider : existing?.provider
+  ) as LlmProvider | undefined;
+  const testingStoredKey = !options.apiKey?.trim();
+
+  // Prevent cross-provider key exfiltration: never decrypt a stored key for provider A
+  // and send it to provider B's endpoint.
+  if (
+    testingStoredKey &&
+    options.provider &&
+    storedProviderForTarget &&
+    options.provider !== storedProviderForTarget
+  ) {
+    throw new AppError(
+      400,
+      'VALIDATION_ERROR',
+      `Requested provider "${options.provider}" does not match stored ${target} provider "${storedProviderForTarget}"`,
+    );
+  }
+
+  const provider = options.provider ?? storedProviderForTarget;
   if (!provider || !(provider in LLM_PROVIDER_TEST_ENDPOINTS)) {
     throw new AppError(400, 'VALIDATION_ERROR', 'Unsupported LLM provider');
   }
 
   const endpoint = LLM_PROVIDER_TEST_ENDPOINTS[provider];
+  const storedEncrypted =
+    target === 'fallback' ? existing?.encryptedFallbackApiKey : existing?.encryptedApiKey;
   const rawApiKey = options.apiKey?.trim()
     ? options.apiKey.trim()
-    : existing
-      ? decryptSecret(existing.encryptedApiKey)
+    : storedEncrypted
+      ? decryptSecret(storedEncrypted)
       : null;
 
   if (!rawApiKey) {
-    throw new AppError(400, 'VALIDATION_ERROR', 'No API key provided or stored to test');
+    throw new AppError(
+      400,
+      'VALIDATION_ERROR',
+      target === 'fallback'
+        ? 'No fallback API key provided or stored to test'
+        : 'No API key provided or stored to test',
+    );
   }
 
   const fetchFn = options.fetchImpl ?? fetch;
@@ -346,7 +421,8 @@ export async function testWorkspaceLlmKey(
 
   const latencyMs = Date.now() - startedAt;
 
-  if (existing) {
+  // Only update primary lastTestedAt/lastTestStatus when verifying the stored primary key
+  if (existing && target === 'primary' && testingStoredKey) {
     await prisma.workspaceLlmConfig.update({
       where: { workspaceId },
       data: {
@@ -357,6 +433,7 @@ export async function testWorkspaceLlmKey(
   }
 
   return {
+    target,
     provider,
     endpoint,
     ok,
