@@ -364,8 +364,9 @@ export async function executeRagQuery(
   citations: RagCitationDto[];
   historyEntryId: string;
 }> {
-  await requireActiveBoardReadAccess(userId, boardId);
-  await assertPromptSafe(input.question, 'rag', fetch, { userId, boardId });
+  const access = await requireActiveBoardReadAccess(userId, boardId);
+  const firewallContext = { userId, workspaceId: access.workspaceId, boardId };
+  await assertPromptSafe(input.question, 'rag', fetch, firewallContext);
 
   const aiResult: AiAnswerResult = await deps.aiClient.answerQuestion({
     boardId,
@@ -375,13 +376,13 @@ export async function executeRagQuery(
     signal: input.signal,
   });
 
-  const firewallScan = await scanOutputWithFirewall(aiResult.answer ?? '');
+  const firewallScan = await scanOutputWithFirewall(aiResult.answer ?? '', fetch, firewallContext);
   const redactedAnswer = redactSecrets(firewallScan.redactedText);
   const citations: RagCitationDto[] = await Promise.all(
     (aiResult.citations ?? []).map(async (c) => {
       let snippet: string | null = null;
       if (c.snippet) {
-        const snippetScan = await scanOutputWithFirewall(c.snippet);
+        const snippetScan = await scanOutputWithFirewall(c.snippet, fetch, firewallContext);
         snippet = redactSecrets(snippetScan.redactedText);
       }
       return {

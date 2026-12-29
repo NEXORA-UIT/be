@@ -301,28 +301,43 @@ export async function broadcastAiProposalUpdated(
     conversationId?: string | null;
   },
 ) {
-  const recipients = new Set<string>([requestedBy]);
+  const recipients = new Set<string>();
   try {
     const board = await prisma.board.findUnique({
       where: { id: boardId },
       select: {
         workspaceId: true,
         memberships: {
-          where: { role: 'PM' },
-          select: { userId: true },
+          select: { userId: true, role: true },
         },
       },
     });
     if (board) {
-      for (const m of board.memberships) recipients.add(m.userId);
-      const owners = await prisma.workspaceMembership.findMany({
-        where: { workspaceId: board.workspaceId, role: 'OWNER', endedAt: null },
-        select: { userId: true },
+      const activeWorkspaceMembers = await prisma.workspaceMembership.findMany({
+        where: { workspaceId: board.workspaceId, endedAt: null },
+        select: { userId: true, role: true },
       });
-      for (const o of owners) recipients.add(o.userId);
+      const activeWsUserIds = new Set(activeWorkspaceMembers.map((m) => m.userId));
+      const ownerIds = new Set(
+        activeWorkspaceMembers.filter((m) => m.role === 'OWNER').map((o) => o.userId),
+      );
+      const activeBoardMemberIds = new Set(
+        board.memberships.filter((m) => activeWsUserIds.has(m.userId)).map((m) => m.userId),
+      );
+
+      for (const m of board.memberships) {
+        if (m.role === 'PM' && activeWsUserIds.has(m.userId)) {
+          recipients.add(m.userId);
+        }
+      }
+      for (const oid of ownerIds) recipients.add(oid);
+      // Only notify requestedBy if they still have active board + workspace membership or ownership
+      if (activeBoardMemberIds.has(requestedBy) || ownerIds.has(requestedBy)) {
+        recipients.add(requestedBy);
+      }
     }
   } catch {
-    // Fallback to requestedBy if lookup fails
+    // Do not leak events to unverified recipients if lookup fails
   }
 
   for (const recipientId of recipients) {

@@ -7,6 +7,7 @@ import {
   type Response,
 } from 'express';
 import { z } from 'zod';
+import { redis } from '../../../infrastructure/redis/client.js';
 import { AppError } from '../../../shared/errors/app.error.js';
 import { requireAuth } from '../../auth/middlewares/require-auth.middleware.js';
 import {
@@ -59,14 +60,76 @@ const approveBypassSchema = z.object({
 });
 
 const PANIC_REVOKE_WINDOW_MS = 60_000;
+const PANIC_REVOKE_WINDOW_SECONDS = Math.ceil(PANIC_REVOKE_WINDOW_MS / 1000);
 const PANIC_REVOKE_MAX_REQUESTS = 5;
+const PANIC_REVOKE_REDIS_PREFIX = 'nexora:ratelimit:panic-revoke:';
+const PANIC_REVOKE_LUA_SCRIPT = `
+local count = redis.call('INCR', KEYS[1])
+if count == 1 or redis.call('TTL', KEYS[1]) < 0 then
+  redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+end
+return count
+`;
 const panicRevokeRateMap = new Map<string, number[]>();
 
-function enforcePanicRevokeRateLimit(adminUserId: string): void {
+type PanicRevokeRedisClient = {
+  isReady?: boolean;
+  eval: (script: string, options: { keys: string[]; arguments: string[] }) => Promise<unknown>;
+};
+
+export function resetPanicRevokeRateLimitMemory(): void {
+  panicRevokeRateMap.clear();
+}
+
+export async function enforcePanicRevokeRateLimit(
+  adminUserId: string,
+  redisClient: PanicRevokeRedisClient = redis,
+): Promise<void> {
+  if (redisClient.isReady) {
+    try {
+      const redisKey = `${PANIC_REVOKE_REDIS_PREFIX}${adminUserId}`;
+      const rawCount = await redisClient.eval(PANIC_REVOKE_LUA_SCRIPT, {
+        keys: [redisKey],
+        arguments: [String(PANIC_REVOKE_WINDOW_SECONDS)],
+      });
+      const count = Number(rawCount);
+      if (!Number.isSafeInteger(count) || count < 1) {
+        throw new Error(`Unexpected non-numeric Redis rate limit count: ${String(rawCount)}`);
+      }
+      if (count > PANIC_REVOKE_MAX_REQUESTS) {
+        throw new AppError(429, 'RATE_LIMIT_EXCEEDED', 'Too many panic-revoke requests');
+      }
+      return;
+    } catch (error) {
+      if (error instanceof AppError) throw error;
+      console.warn(
+        '[security] panic-revoke Redis rate limiter failed; falling back to in-memory map',
+        {
+          adminUserId,
+          error: error instanceof Error ? error.message : String(error),
+        },
+      );
+    }
+  } else {
+    console.warn(
+      '[security] Redis not ready; using in-memory fallback for panic-revoke rate limiter',
+      {
+        adminUserId,
+      },
+    );
+  }
+
   const now = Date.now();
-  const timestamps = (panicRevokeRateMap.get(adminUserId) ?? []).filter(
-    (ts) => now - ts < PANIC_REVOKE_WINDOW_MS,
-  );
+  // Prune expired entries across all keys to prevent unbounded Map growth
+  for (const [key, list] of panicRevokeRateMap.entries()) {
+    const active = list.filter((ts) => now - ts < PANIC_REVOKE_WINDOW_MS);
+    if (active.length === 0) {
+      panicRevokeRateMap.delete(key);
+    } else if (active.length !== list.length) {
+      panicRevokeRateMap.set(key, active);
+    }
+  }
+  const timestamps = panicRevokeRateMap.get(adminUserId) ?? [];
   if (timestamps.length >= PANIC_REVOKE_MAX_REQUESTS) {
     throw new AppError(429, 'RATE_LIMIT_EXCEEDED', 'Too many panic-revoke requests');
   }
@@ -181,7 +244,11 @@ systemAdminRouter.patch(
     if (!parsed.success) {
       throw new AppError(400, 'VALIDATION_ERROR', 'isFrozen must be a boolean');
     }
-    const data = await updateWorkspaceFreeze(paramUuid(request, 'id'), parsed.data.isFrozen);
+    const data = await updateWorkspaceFreeze(
+      paramUuid(request, 'id'),
+      parsed.data.isFrozen,
+      request.auth.userId,
+    );
     response.json({ success: true, data });
   }),
 );
@@ -196,11 +263,15 @@ systemAdminRouter.get(
 systemAdminRouter.post(
   '/security/panic-revoke',
   wrap(async (request, response) => {
-    enforcePanicRevokeRateLimit(request.auth.userId);
     const parsed = panicRevokeSchema.safeParse(request.body);
     if (!parsed.success) {
-      throw new AppError(400, 'VALIDATION_ERROR', 'Confirmation body { confirm: "REVOKE_ALL" } is required');
+      throw new AppError(
+        400,
+        'VALIDATION_ERROR',
+        'Confirmation body { confirm: "REVOKE_ALL" } is required',
+      );
     }
+    await enforcePanicRevokeRateLimit(request.auth.userId);
     response.json({
       success: true,
       data: await panicRevokeAllTokens(request.auth.userId, {

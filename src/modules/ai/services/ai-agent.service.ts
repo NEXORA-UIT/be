@@ -21,9 +21,14 @@ export function estimateLlmCostUsd(
   model: string,
   promptTokens: number,
   completionTokens: number,
+  thoughtsTokens: number = 0,
 ): number {
   const normalizedProvider = provider.trim().toLowerCase();
   const normalizedModel = model.trim().toLowerCase();
+  const billableOutputTokens =
+    normalizedProvider === 'gemini'
+      ? completionTokens + Math.max(0, thoughtsTokens)
+      : completionTokens;
 
   let inputPerMillion = 0;
   let outputPerMillion = 0;
@@ -46,15 +51,41 @@ export function estimateLlmCostUsd(
       outputPerMillion = 0.6;
     }
   } else if (normalizedProvider === 'openai') {
-    if (normalizedModel.includes('gpt-4o-mini') || normalizedModel.includes('mini')) {
+    if (normalizedModel.includes('gpt-4.1-nano')) {
+      inputPerMillion = 0.1;
+      outputPerMillion = 0.4;
+    } else if (normalizedModel.includes('gpt-4.1-mini')) {
+      inputPerMillion = 0.4;
+      outputPerMillion = 1.6;
+    } else if (normalizedModel.includes('gpt-4.1')) {
+      inputPerMillion = 2.0;
+      outputPerMillion = 8.0;
+    } else if (normalizedModel.includes('o1-mini')) {
+      inputPerMillion = 1.1;
+      outputPerMillion = 4.4;
+    } else if (normalizedModel.includes('o1-pro')) {
+      inputPerMillion = 150.0;
+      outputPerMillion = 600.0;
+    } else if (normalizedModel.includes('o3-pro')) {
+      inputPerMillion = 20.0;
+      outputPerMillion = 80.0;
+    } else if (normalizedModel.includes('o3-mini') || normalizedModel.includes('o4-mini')) {
+      inputPerMillion = 1.1;
+      outputPerMillion = 4.4;
+    } else if (normalizedModel === 'o1' || normalizedModel.startsWith('o1-')) {
+      inputPerMillion = 15.0;
+      outputPerMillion = 60.0;
+    } else if (normalizedModel === 'o3' || normalizedModel.startsWith('o3-')) {
+      inputPerMillion = 2.0;
+      outputPerMillion = 8.0;
+    } else if (normalizedModel.includes('gpt-4o-mini')) {
       inputPerMillion = 0.15;
       outputPerMillion = 0.6;
     } else if (normalizedModel.includes('gpt-4o')) {
       inputPerMillion = 2.5;
       outputPerMillion = 10.0;
     } else {
-      inputPerMillion = 0.15;
-      outputPerMillion = 0.6;
+      return 0;
     }
   } else {
     return 0;
@@ -63,7 +94,7 @@ export function estimateLlmCostUsd(
   return Number(
     (
       (promptTokens / 1_000_000) * inputPerMillion +
-      (completionTokens / 1_000_000) * outputPerMillion
+      (billableOutputTokens / 1_000_000) * outputPerMillion
     ).toFixed(6),
   );
 }
@@ -332,11 +363,9 @@ export async function streamAgentChat(
 
         if (frame.event === 'delta' && isJson && parsedFrame && typeof parsedFrame === 'object') {
           const text = (parsedFrame as { text?: unknown }).text;
-          if (typeof text === 'string') {
+          if (typeof text === 'string' && text.length > 0) {
             accumulatedDelta += text;
           }
-          // Hold raw delta chunks until full output passes scanOutputWithFirewall
-          // so split secrets/PEM/JWT/canary across chunks cannot leak.
           continue;
         }
 
@@ -352,7 +381,12 @@ export async function streamAgentChat(
       writeSse(response, 'status', { message: 'Verifying response safety...' });
       const rawAnswerText =
         typeof donePayload.answer === 'string' ? donePayload.answer : accumulatedDelta;
-      const firewallScan = await scanOutputWithFirewall(rawAnswerText, fetchImpl);
+      const firewallContext = {
+        userId,
+        workspaceId: access.workspaceId,
+        boardId,
+      };
+      const firewallScan = await scanOutputWithFirewall(rawAnswerText, fetchImpl, firewallContext);
       if (firewallScan.alertTriggered || firewallScan.canaryLeaked) {
         console.warn('[security] prompt-firewall output alert', {
           boardId,
@@ -366,7 +400,7 @@ export async function streamAgentChat(
       const scanJsonField = async <T>(field: T): Promise<T> => {
         if (field === undefined || field === null) return field;
         const serialized = JSON.stringify(field);
-        const scan = await scanOutputWithFirewall(serialized, fetchImpl);
+        const scan = await scanOutputWithFirewall(serialized, fetchImpl, firewallContext);
         if (scan.alertTriggered || scan.canaryLeaked) {
           console.warn('[security] prompt-firewall structured output alert', {
             boardId,
@@ -414,9 +448,10 @@ export async function streamAgentChat(
         ? await scanJsonField(rawUpstreamProposals)
         : undefined;
 
-      if (answerText) {
-        writeSse(response, 'delta', { text: answerText });
+      if (abortController.signal.aborted) {
+        return;
       }
+
       const safeDonePayload: Record<string, unknown> = {
         ...donePayload,
         answer: answerText,
@@ -430,49 +465,60 @@ export async function streamAgentChat(
       };
 
       // Best-effort token & cost usage logging
-      try {
-        const usage =
-          donePayload.usage && typeof donePayload.usage === 'object'
-            ? (donePayload.usage as Record<string, unknown>)
-            : null;
-        const promptTokens =
-          typeof usage?.prompt_tokens === 'number' && usage.prompt_tokens >= 0
-            ? Math.round(usage.prompt_tokens)
-            : Math.max(1, Math.ceil((input.question?.length ?? 0) / 4));
-        const completionTokens =
-          typeof usage?.completion_tokens === 'number' && usage.completion_tokens >= 0
-            ? Math.round(usage.completion_tokens)
-            : Math.max(1, Math.ceil(answerText.length / 4));
-        const provider =
-          typeof donePayload.provider === 'string' && donePayload.provider.trim()
-            ? donePayload.provider.trim().toLowerCase()
-            : (byokConfig?.provider ?? 'unknown');
-        const model =
-          typeof donePayload.model === 'string' && donePayload.model.trim()
-            ? donePayload.model.trim()
-            : (byokConfig?.modelName ?? 'unknown');
-        const estimatedCostUsd = estimateLlmCostUsd(provider, model, promptTokens, completionTokens);
-        await prisma.aiUsageLog.create({
-          data: {
-            workspaceId: access.workspaceId,
-            boardId,
-            userId,
-            provider,
-            model,
-            promptTokens,
-            completionTokens,
-            estimatedCostUsd,
-          },
-        });
-      } catch (usageError) {
-        console.warn('[ai] failed to persist AiUsageLog', {
-          workspaceId: access.workspaceId,
-          boardId,
-          userId,
-          error: usageError instanceof Error ? usageError.message : String(usageError),
-        });
-      }
-      writeSse(response, 'done', safeDonePayload);
+      const usage =
+        donePayload.usage && typeof donePayload.usage === 'object'
+          ? (donePayload.usage as Record<string, unknown>)
+          : null;
+      const hasRealPrompt =
+        typeof usage?.prompt_tokens === 'number' &&
+        Number.isFinite(usage.prompt_tokens) &&
+        usage.prompt_tokens >= 0;
+      const hasRealCompletion =
+        typeof usage?.completion_tokens === 'number' &&
+        Number.isFinite(usage.completion_tokens) &&
+        usage.completion_tokens >= 0;
+      const hasRealThoughts =
+        typeof usage?.thoughts_tokens === 'number' &&
+        Number.isFinite(usage.thoughts_tokens) &&
+        usage.thoughts_tokens >= 0;
+      const isEstimatedUsage = !hasRealPrompt || !hasRealCompletion || usage?.is_estimated === true;
+      const promptTokens = hasRealPrompt
+        ? Math.round(usage.prompt_tokens as number)
+        : Math.max(1, Math.ceil((input.question?.length ?? 0) / 4));
+      const completionTokens = hasRealCompletion
+        ? Math.round(usage.completion_tokens as number)
+        : Math.max(1, Math.ceil(answerText.length / 4));
+      const thoughtsTokens = hasRealThoughts ? Math.round(usage.thoughts_tokens as number) : 0;
+      const totalTokens =
+        typeof usage?.total_tokens === 'number' &&
+        Number.isFinite(usage.total_tokens) &&
+        usage.total_tokens >= promptTokens + completionTokens + thoughtsTokens
+          ? Math.round(usage.total_tokens)
+          : promptTokens + completionTokens + thoughtsTokens;
+      const provider =
+        typeof donePayload.provider === 'string' && donePayload.provider.trim()
+          ? donePayload.provider.trim().toLowerCase()
+          : (byokConfig?.provider ?? 'unknown');
+      const model =
+        typeof donePayload.model === 'string' && donePayload.model.trim()
+          ? donePayload.model.trim()
+          : (byokConfig?.modelName ?? 'unknown');
+      const estimatedCostUsd = estimateLlmCostUsd(
+        provider,
+        model,
+        promptTokens,
+        completionTokens,
+        thoughtsTokens,
+      );
+
+      safeDonePayload.usage = {
+        prompt_tokens: promptTokens,
+        completion_tokens: completionTokens,
+        ...(hasRealThoughts ? { thoughts_tokens: thoughtsTokens } : {}),
+        total_tokens: totalTokens,
+        is_estimated: isEstimatedUsage,
+      };
+
       const citations = Array.isArray(scannedCitations)
         ? (scannedCitations as Prisma.InputJsonValue)
         : Prisma.JsonNull;
@@ -568,6 +614,41 @@ export async function streamAgentChat(
         },
       );
 
+      try {
+        await prisma.aiUsageLog.create({
+          data: {
+            workspaceId: access.workspaceId,
+            boardId,
+            userId,
+            provider,
+            model,
+            promptTokens,
+            completionTokens,
+            estimatedCostUsd,
+            isEstimated: isEstimatedUsage,
+          },
+        });
+      } catch (usageError) {
+        console.warn('[ai] failed to persist AiUsageLog', {
+          workspaceId: access.workspaceId,
+          boardId,
+          userId,
+          error: redactSecrets(
+            usageError instanceof Error ? usageError.message : String(usageError),
+          ),
+        });
+      }
+
+      // Emit `delta`, `done`, and `persisted` AFTER transaction commit & firewall verification
+      if (answerText) {
+        writeSse(response, 'delta', { text: answerText });
+      }
+      writeSse(response, 'done', {
+        ...safeDonePayload,
+        conversationId: resolvedConversationId,
+        messageId: assistantMessageId,
+        proposalIds,
+      });
       writeSse(response, 'persisted', {
         conversationId: resolvedConversationId,
         messageId: assistantMessageId,
@@ -575,10 +656,15 @@ export async function streamAgentChat(
       });
     }
   } catch (error) {
+    console.error('[ai] streamAgentChat interrupted', {
+      boardId,
+      userId,
+      error: redactSecrets(error instanceof Error ? error.message : String(error)),
+    });
     if (!abortController.signal.aborted) {
       writeSse(response, 'error', {
         code: 'AI_STREAM_INTERRUPTED',
-        detail: redactSecrets(error instanceof Error ? error.message : 'Stream interrupted'),
+        detail: 'AI response stream was interrupted. Please try again.',
       });
     }
   } finally {

@@ -9,10 +9,7 @@ import { AppError } from '../../../shared/errors/app.error.js';
 import { logoutAll } from '../../auth/services/token.service.js';
 import { buildFirewallHeaders } from '../../ai/utils/prompt-firewall.util.js';
 import { getVaultHealth } from './credential-broker.service.js';
-import {
-  BYPASSABLE_INCIDENT_TYPES,
-  recordSecurityIncident,
-} from './security-incident.service.js';
+import { BYPASSABLE_INCIDENT_TYPES, recordSecurityIncident } from './security-incident.service.js';
 
 export async function getAiKillSwitch() {
   const setting = await prisma.systemSetting.upsert({
@@ -32,21 +29,36 @@ export async function setAiKillSwitch(
   adminUserId: string,
   input: { isAiDisabled: boolean; maintenanceMessage?: string | null },
 ) {
-  const setting = await prisma.systemSetting.upsert({
-    where: { id: 'default' },
-    update: {
-      isAiDisabled: input.isAiDisabled,
-      ...(input.maintenanceMessage !== undefined
-        ? { maintenanceMessage: input.maintenanceMessage }
-        : {}),
-      updatedBy: adminUserId,
-    },
-    create: {
-      id: 'default',
-      isAiDisabled: input.isAiDisabled,
-      maintenanceMessage: input.maintenanceMessage ?? null,
-      updatedBy: adminUserId,
-    },
+  const setting = await prisma.$transaction(async (tx) => {
+    const updated = await tx.systemSetting.upsert({
+      where: { id: 'default' },
+      update: {
+        isAiDisabled: input.isAiDisabled,
+        ...(input.maintenanceMessage !== undefined
+          ? { maintenanceMessage: input.maintenanceMessage }
+          : {}),
+        updatedBy: adminUserId,
+      },
+      create: {
+        id: 'default',
+        isAiDisabled: input.isAiDisabled,
+        maintenanceMessage: input.maintenanceMessage ?? null,
+        updatedBy: adminUserId,
+      },
+    });
+    await tx.systemAuditLog.create({
+      data: {
+        actorUserId: adminUserId,
+        action: input.isAiDisabled ? 'AI_KILL_SWITCH_ENABLED' : 'AI_KILL_SWITCH_DISABLED',
+        targetType: 'SYSTEM_SETTING',
+        targetId: 'default',
+        metadata: {
+          isAiDisabled: updated.isAiDisabled,
+          maintenanceMessage: updated.maintenanceMessage,
+        },
+      },
+    });
+    return updated;
   });
   return {
     isAiDisabled: setting.isAiDisabled,
@@ -118,18 +130,30 @@ export async function updateAdminUserStatus(
   });
   if (!existing) throw accessErrors.notFound('User');
 
-  const updated = await prisma.user.update({
-    where: { id: targetUserId },
-    data: { status },
-    select: {
-      id: true,
-      email: true,
-      fullName: true,
-      avatarUrl: true,
-      systemRole: true,
-      status: true,
-      updatedAt: true,
-    },
+  const updated = await prisma.$transaction(async (tx) => {
+    const user = await tx.user.update({
+      where: { id: targetUserId },
+      data: { status },
+      select: {
+        id: true,
+        email: true,
+        fullName: true,
+        avatarUrl: true,
+        systemRole: true,
+        status: true,
+        updatedAt: true,
+      },
+    });
+    await tx.systemAuditLog.create({
+      data: {
+        actorUserId: adminUserId,
+        action: status === UserStatus.LOCKED ? 'USER_LOCKED' : 'USER_UNLOCKED',
+        targetType: 'USER',
+        targetId: targetUserId,
+        metadata: { status },
+      },
+    });
+    return user;
   });
 
   if (status === UserStatus.LOCKED) {
@@ -200,17 +224,33 @@ export async function listAdminWorkspaces(params: {
   };
 }
 
-export async function updateWorkspaceFreeze(workspaceId: string, isFrozen: boolean) {
+export async function updateWorkspaceFreeze(
+  workspaceId: string,
+  isFrozen: boolean,
+  adminUserId: string,
+) {
   const existing = await prisma.workspace.findUnique({
     where: { id: workspaceId },
     select: { id: true },
   });
   if (!existing) throw accessErrors.notFound('Workspace');
 
-  const updated = await prisma.workspace.update({
-    where: { id: workspaceId },
-    data: { isFrozen },
-    select: { id: true, name: true, isFrozen: true, archivedAt: true, updatedAt: true },
+  const updated = await prisma.$transaction(async (tx) => {
+    const workspace = await tx.workspace.update({
+      where: { id: workspaceId },
+      data: { isFrozen },
+      select: { id: true, name: true, isFrozen: true, archivedAt: true, updatedAt: true },
+    });
+    await tx.systemAuditLog.create({
+      data: {
+        actorUserId: adminUserId,
+        action: isFrozen ? 'WORKSPACE_FROZEN' : 'WORKSPACE_UNFROZEN',
+        targetType: 'WORKSPACE',
+        targetId: workspaceId,
+        metadata: { isFrozen, workspaceName: workspace.name },
+      },
+    });
+    return workspace;
   });
 
   if (isFrozen) {
@@ -268,7 +308,8 @@ export async function getSecurityOverview(fetchImpl: typeof fetch = fetch) {
         const totalOutput = typeof raw.total_output_scans === 'number' ? raw.total_output_scans : 0;
         firewallMetrics = {
           totalScans: totalInput + totalOutput,
-          blockedInjections: typeof raw.blocked_injections === 'number' ? raw.blocked_injections : 0,
+          blockedInjections:
+            typeof raw.blocked_injections === 'number' ? raw.blocked_injections : 0,
           redactedSecrets: typeof raw.redacted_secrets === 'number' ? raw.redacted_secrets : 0,
           canaryAlerts: typeof raw.canary_alerts === 'number' ? raw.canary_alerts : 0,
         };
@@ -337,6 +378,19 @@ export async function panicRevokeAllTokens(
         });
         sessionCount = sessionResult.count;
       }
+      await tx.systemAuditLog.create({
+        data: {
+          actorUserId,
+          action: 'PANIC_REVOKE_ALL_TOKENS',
+          targetType: 'SYSTEM',
+          targetId: 'global',
+          metadata: {
+            revokedGithubTokens: githubResult.count,
+            revokedOAuthTokens: oauthResult.count,
+            revokedSessions: sessionCount,
+          },
+        },
+      });
       return {
         githubCount: githubResult.count,
         oauthCount: oauthResult.count,
@@ -418,7 +472,7 @@ export async function listSecurityIncidents(params: {
     items: rows.map((row) => ({
       id: row.id,
       userId: row.userId,
-      user: row.userId ? userMap.get(row.userId) ?? null : null,
+      user: row.userId ? (userMap.get(row.userId) ?? null) : null,
       workspaceId: row.workspaceId,
       boardId: row.boardId,
       incidentType: row.incidentType,
@@ -443,6 +497,7 @@ type AiUsageWindowSummary = {
   totalCompletionTokens: number;
   totalEstimatedCostUsd: number;
   requestCount: number;
+  estimatedRequestCount: number;
   byProvider: Array<{
     provider: string;
     promptTokens: number;
@@ -453,16 +508,21 @@ type AiUsageWindowSummary = {
 };
 
 async function aggregateAiUsageSince(since: Date): Promise<AiUsageWindowSummary> {
-  const rows = await prisma.aiUsageLog.groupBy({
-    by: ['provider'],
-    where: { createdAt: { gte: since } },
-    _sum: {
-      promptTokens: true,
-      completionTokens: true,
-      estimatedCostUsd: true,
-    },
-    _count: { _all: true },
-  });
+  const [rows, estimatedRequestCount] = await Promise.all([
+    prisma.aiUsageLog.groupBy({
+      by: ['provider'],
+      where: { createdAt: { gte: since } },
+      _sum: {
+        promptTokens: true,
+        completionTokens: true,
+        estimatedCostUsd: true,
+      },
+      _count: { _all: true },
+    }),
+    prisma.aiUsageLog.count({
+      where: { createdAt: { gte: since }, isEstimated: true },
+    }),
+  ]);
 
   let totalPromptTokens = 0;
   let totalCompletionTokens = 0;
@@ -492,6 +552,7 @@ async function aggregateAiUsageSince(since: Date): Promise<AiUsageWindowSummary>
     totalCompletionTokens,
     totalEstimatedCostUsd: Number(totalEstimatedCostUsd.toFixed(6)),
     requestCount,
+    estimatedRequestCount,
     byProvider,
   };
 }
@@ -658,7 +719,7 @@ export async function listSystemAuditLogs(params: {
         ],
       },
       select: { id: true },
-      take: 100,
+      take: 1000,
     });
     const matchingUserIds = matchingUsers.map((u) => u.id);
     where.OR = [

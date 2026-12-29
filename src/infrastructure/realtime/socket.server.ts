@@ -2,6 +2,7 @@ import type { Server as HttpServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { createAdapter } from '@socket.io/redis-adapter';
 import { Server, type Socket } from 'socket.io';
+import { parseAllowedOrigins } from '../../app.js';
 import { redis } from '../redis/client.js';
 import { prisma } from '../database/prisma.js';
 import { requireBoardAccess } from '../../shared/authorization/access.service.js';
@@ -9,7 +10,11 @@ import { requireWorkspaceAccess } from '../../shared/authorization/access.servic
 import { authenticate } from '../../modules/auth/services/token.service.js';
 import { parseCardId, moveCardSchema } from '../../modules/cards/dto/card.schema.js';
 import { moveCard } from '../../modules/cards/services/card.service.js';
-import { registerRealtimeGateway, type BoardChangeEvent } from './events.js';
+import {
+  registerRealtimeGateway,
+  type AiProposalUpdatedPayload,
+  type BoardChangeEvent,
+} from './events.js';
 
 const SOCKET_PATH = '/realtime/socket.io';
 const MAX_COMMANDS_PER_SECOND = 30;
@@ -38,6 +43,7 @@ type ServerEvents = {
     schemaVersion: 1;
   }) => void;
   'notifications:changed': (event: { change: 'notifications' }) => void;
+  'ai:proposal:updated': (event: AiProposalUpdatedPayload) => void;
   'session:expired': () => void;
 };
 
@@ -47,6 +53,7 @@ type SocketData = {
   accessExpiresAt: number;
   commandWindowStartedAt: number;
   commandCount: number;
+  boardIntentSeq: Map<string, number>;
 };
 
 type NexoraSocket = Socket<ClientEvents, ServerEvents, Record<string, never>, SocketData>;
@@ -58,7 +65,8 @@ function socketError(code: string) {
 }
 
 function isAllowedOrigin(origin: string | undefined, allowedOrigins: Set<string>) {
-  return !origin || allowedOrigins.has(origin);
+  if (!origin) return true;
+  return allowedOrigins.has(origin.replace(/\/+$/, ''));
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -140,13 +148,20 @@ async function sendWorkspaceChange(
 
 export async function attachSocketServer(httpServer: HttpServer) {
   const allowedOrigins = new Set(
-    (process.env.SOCKET_ALLOWED_ORIGINS ?? 'http://localhost:5173')
-      .split(',')
-      .map((origin) => origin.trim())
-      .filter(Boolean),
+    parseAllowedOrigins(
+      process.env.SOCKET_ALLOWED_ORIGINS?.trim() ||
+        process.env.CORS_ORIGINS?.trim() ||
+        process.env.FRONTEND_URL?.trim(),
+    ),
   );
   const publisher = redis.duplicate();
   const subscriber = redis.duplicate();
+  publisher.on('error', (error: Error) => {
+    console.error('[realtime] Redis publisher error:', error.message);
+  });
+  subscriber.on('error', (error: Error) => {
+    console.error('[realtime] Redis subscriber error:', error.message);
+  });
   await Promise.all([publisher.connect(), subscriber.connect()]);
 
   const io = new Server<ClientEvents, ServerEvents, Record<string, never>, SocketData>(httpServer, {
@@ -172,6 +187,7 @@ export async function attachSocketServer(httpServer: HttpServer) {
       socket.data.accessExpiresAt = authentication.accessExpiresAt;
       socket.data.commandWindowStartedAt = Date.now();
       socket.data.commandCount = 0;
+      socket.data.boardIntentSeq = new Map<string, number>();
       next();
     } catch {
       next(socketError('AUTH_INVALID'));
@@ -192,7 +208,10 @@ export async function attachSocketServer(httpServer: HttpServer) {
       Math.max(0, expiresInMs),
     );
     expiryTimer.unref();
-    typedSocket.once('disconnect', () => clearTimeout(expiryTimer));
+    typedSocket.once('disconnect', () => {
+      clearTimeout(expiryTimer);
+      typedSocket.data.boardIntentSeq.clear();
+    });
 
     typedSocket.on('board:join', async (input, acknowledge) => {
       if (typeof acknowledge !== 'function') return;
@@ -204,11 +223,25 @@ export async function attachSocketServer(httpServer: HttpServer) {
         const boardId = isRecord(input) ? input.boardId : undefined;
         if (typeof boardId !== 'string' || boardId.length > 64)
           throw socketError('BOARD_FORBIDDEN');
+        const nextSeq = (typedSocket.data.boardIntentSeq.get(boardId) ?? 0) + 1;
+        typedSocket.data.boardIntentSeq.set(boardId, nextSeq);
+
         const access = await requireBoardAccess(typedSocket.data.userId, boardId);
         if (access.boardArchivedAt || access.workspaceArchivedAt) {
           throw socketError('BOARD_FORBIDDEN');
         }
+        // Race guard: if board:leave (or another join) superseded this join while awaiting DB, abort
+        if (!typedSocket.connected || typedSocket.data.boardIntentSeq.get(boardId) !== nextSeq) {
+          acknowledge({ ok: false, code: 'JOIN_SUPERSEDED' });
+          return;
+        }
         await typedSocket.join(BOARD_ROOM(boardId));
+        // Re-check after async join() in case board:leave arrived while Redis adapter was subscribing
+        if (!typedSocket.connected || typedSocket.data.boardIntentSeq.get(boardId) !== nextSeq) {
+          await typedSocket.leave(BOARD_ROOM(boardId));
+          acknowledge({ ok: false, code: 'JOIN_SUPERSEDED' });
+          return;
+        }
         acknowledge({ ok: true, data: { boardId } });
       } catch {
         acknowledge({ ok: false, code: 'BOARD_FORBIDDEN' });
@@ -226,6 +259,8 @@ export async function attachSocketServer(httpServer: HttpServer) {
         acknowledge({ ok: false, code: 'RATE_LIMITED' });
         return;
       }
+      const nextSeq = (typedSocket.data.boardIntentSeq.get(boardId) ?? 0) + 1;
+      typedSocket.data.boardIntentSeq.set(boardId, nextSeq);
       await typedSocket.leave(BOARD_ROOM(boardId));
       acknowledge({ ok: true, data: { boardId } });
     });
@@ -334,6 +369,8 @@ export async function attachSocketServer(httpServer: HttpServer) {
     emitWorkspaceChange: (workspaceId, change) => sendWorkspaceChange(io, workspaceId, change),
     emitUserChange: (userId, change) =>
       io.to(USER_ROOM(userId)).emit('notifications:changed', { change }),
+    emitAiProposalUpdated: (userId, data) =>
+      io.to(USER_ROOM(userId)).emit('ai:proposal:updated', data),
     disconnectSession: async (refreshTokenId) => {
       await io.in(SESSION_ROOM(refreshTokenId)).disconnectSockets(true);
     },
@@ -358,7 +395,24 @@ export async function attachSocketServer(httpServer: HttpServer) {
     close: async () => {
       unregisterGateway();
       await new Promise<void>((resolve) => io.close(() => resolve()));
-      await Promise.all([publisher.quit(), subscriber.quit()]);
+      // Bound Redis adapter teardown: fall back to disconnect() if quit() hangs.
+      await Promise.all(
+        [publisher, subscriber].map(async (client) => {
+          let timer: NodeJS.Timeout | undefined;
+          try {
+            await Promise.race([
+              client.quit(),
+              new Promise<never>((_, reject) => {
+                timer = setTimeout(() => reject(new Error('redis quit timeout')), 1_500);
+              }),
+            ]);
+          } catch {
+            client.destroy?.();
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+        }),
+      );
     },
   };
 }
