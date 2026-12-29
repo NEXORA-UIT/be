@@ -146,6 +146,7 @@ export type FirewallOutputScanResult = {
 export async function scanOutputWithFirewall(
   text: string,
   fetchImpl: typeof fetch = fetch,
+  context?: { userId?: string; workspaceId?: string; boardId?: string },
 ): Promise<FirewallOutputScanResult> {
   const fallback: FirewallOutputScanResult = {
     redactedText: text,
@@ -206,6 +207,9 @@ export async function scanOutputWithFirewall(
   const canaryLeaked = Boolean(data.canary_leaked);
   if (canaryLeaked) {
     void recordSecurityIncident({
+      userId: context?.userId,
+      workspaceId: context?.workspaceId,
+      boardId: context?.boardId,
       incidentType: 'CANARY_LEAK',
       severity: 'CRITICAL',
       actionTaken: 'REDACTED',
@@ -213,6 +217,9 @@ export async function scanOutputWithFirewall(
     });
   } else if (alertTriggered) {
     void recordSecurityIncident({
+      userId: context?.userId,
+      workspaceId: context?.workspaceId,
+      boardId: context?.boardId,
       incidentType: 'OUTPUT_DLP',
       severity: 'HIGH',
       actionTaken: 'REDACTED',

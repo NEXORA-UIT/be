@@ -46,15 +46,32 @@ export function estimateLlmCostUsd(
       outputPerMillion = 0.6;
     }
   } else if (normalizedProvider === 'openai') {
-    if (normalizedModel.includes('gpt-4o-mini') || normalizedModel.includes('mini')) {
+    if (normalizedModel.includes('gpt-4.1-nano')) {
+      inputPerMillion = 0.1;
+      outputPerMillion = 0.4;
+    } else if (normalizedModel.includes('gpt-4.1-mini')) {
+      inputPerMillion = 0.4;
+      outputPerMillion = 1.6;
+    } else if (normalizedModel.includes('gpt-4.1')) {
+      inputPerMillion = 2.0;
+      outputPerMillion = 8.0;
+    } else if (normalizedModel.includes('o3-mini') || normalizedModel.includes('o4-mini')) {
+      inputPerMillion = 1.1;
+      outputPerMillion = 4.4;
+    } else if (normalizedModel === 'o1' || normalizedModel.startsWith('o1-')) {
+      inputPerMillion = 15.0;
+      outputPerMillion = 60.0;
+    } else if (normalizedModel === 'o3' || normalizedModel.startsWith('o3-')) {
+      inputPerMillion = 2.0;
+      outputPerMillion = 8.0;
+    } else if (normalizedModel.includes('gpt-4o-mini')) {
       inputPerMillion = 0.15;
       outputPerMillion = 0.6;
     } else if (normalizedModel.includes('gpt-4o')) {
       inputPerMillion = 2.5;
       outputPerMillion = 10.0;
     } else {
-      inputPerMillion = 0.15;
-      outputPerMillion = 0.6;
+      return 0;
     }
   } else {
     return 0;
@@ -133,6 +150,77 @@ function redactJsonValue(value: unknown): unknown {
     return out;
   }
   return value;
+}
+
+export const STREAM_DLP_WINDOW_CHARS = 192;
+const MAX_PEM_HOLDBACK_CHARS = 8192;
+const PARTIAL_SECRET_PREFIX_RE =
+  /(?:-----BEGIN(?:\s+[A-Z0-9 ]*)?$|eyJ[A-Za-z0-9_.-]*$|sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]*$|gh[pousr]_[A-Za-z0-9_]*$|github_pat_[A-Za-z0-9_]*$|AKIA[0-9A-Z]*$|AIza[0-9A-Za-z_-]*$|(?:postgres(?:ql)?|redis(?:s)?|mongodb(?:\+srv)?):\/\/[^\s'"<>]*$)/i;
+
+/**
+ * Sliding-window DLP flusher:
+ * 1. Runs `redactSecrets` on the ENTIRE `pendingWindow` BEFORE slicing so any secret
+ *    spanning the flush boundary is redacted in place rather than leaking unredacted.
+ * 2. Holds back incomplete PEM blocks (`-----BEGIN ...` without matching `-----END ...`)
+ *    and incomplete secret/URI/canary prefixes near the flush boundary.
+ */
+export function flushSafeDlpStreamWindow(
+  pendingWindow: string,
+  minHoldbackChars: number = STREAM_DLP_WINDOW_CHARS,
+): { safeChunk: string; remainingWindow: string } {
+  const redacted = redactSecrets(pendingWindow);
+
+  // Hold back incomplete PEM private key blocks until the closing marker arrives (up to safety cap)
+  const pemStartIdx = redacted.indexOf('-----BEGIN ');
+  if (pemStartIdx !== -1 && redacted.length - pemStartIdx < MAX_PEM_HOLDBACK_CHARS) {
+    return {
+      safeChunk: redacted.slice(0, pemStartIdx),
+      remainingWindow: redacted.slice(pemStartIdx),
+    };
+  }
+
+  // Determine required holdback (at least minHoldbackChars, or longer if canary token is longer)
+  const canaryToken = process.env.NEXORA_CANARY_TOKEN?.trim() ?? '';
+  const effectiveHoldback = Math.max(minHoldbackChars, canaryToken.length + 16);
+
+  if (redacted.length <= effectiveHoldback) {
+    return { safeChunk: '', remainingWindow: redacted };
+  }
+
+  let flushLen = redacted.length - effectiveHoldback;
+
+  // Never split inside a potential secret/token/URI prefix straddling flushLen
+  const prefixCandidate = redacted.slice(0, flushLen);
+  const partialMatch = prefixCandidate.match(PARTIAL_SECRET_PREFIX_RE);
+  if (partialMatch && partialMatch.index !== undefined) {
+    flushLen = partialMatch.index;
+  }
+
+  // Also check if a non-whitespace token straddling flushLen starts with a known secret prefix
+  if (flushLen > 0 && flushLen < redacted.length && !/\s/.test(redacted[flushLen - 1]!)) {
+    let tokenStart = flushLen - 1;
+    while (tokenStart > 0 && !/\s/.test(redacted[tokenStart - 1]!)) {
+      tokenStart -= 1;
+    }
+    const tokenSlice = redacted.slice(tokenStart, Math.min(redacted.length, tokenStart + 64));
+    if (
+      /^(?:-----BEGIN|eyJ|sk-|gh[pousr]_|github_pat_|AKIA|AIza|(?:postgres|redis|mongodb))/i.test(
+        tokenSlice,
+      ) ||
+      (canaryToken && canaryToken.startsWith(redacted.slice(tokenStart, flushLen)))
+    ) {
+      flushLen = tokenStart;
+    }
+  }
+
+  if (flushLen <= 0) {
+    return { safeChunk: '', remainingWindow: redacted };
+  }
+
+  return {
+    safeChunk: redacted.slice(0, flushLen),
+    remainingWindow: redacted.slice(flushLen),
+  };
 }
 
 function writeSse(response: Response, event: string, data: unknown) {
@@ -303,6 +391,8 @@ export async function streamAgentChat(
   let donePayload: Record<string, unknown> | null = null;
   let hadError = false;
   let accumulatedDelta = '';
+  let pendingStreamWindow = '';
+  let streamedDeltaChars = 0;
 
   try {
     while (true) {
@@ -332,11 +422,21 @@ export async function streamAgentChat(
 
         if (frame.event === 'delta' && isJson && parsedFrame && typeof parsedFrame === 'object') {
           const text = (parsedFrame as { text?: unknown }).text;
-          if (typeof text === 'string') {
+          if (typeof text === 'string' && text.length > 0) {
             accumulatedDelta += text;
+            pendingStreamWindow += text;
+            // Sliding-window DLP: redact the ENTIRE pendingStreamWindow before slicing,
+            // holding back trailing chars and any incomplete PEM/secret prefixes.
+            const { safeChunk, remainingWindow } = flushSafeDlpStreamWindow(
+              pendingStreamWindow,
+              STREAM_DLP_WINDOW_CHARS,
+            );
+            pendingStreamWindow = remainingWindow;
+            if (safeChunk) {
+              writeSse(response, 'delta', { text: safeChunk });
+              streamedDeltaChars += safeChunk.length;
+            }
           }
-          // Hold raw delta chunks until full output passes scanOutputWithFirewall
-          // so split secrets/PEM/JWT/canary across chunks cannot leak.
           continue;
         }
 
@@ -352,7 +452,12 @@ export async function streamAgentChat(
       writeSse(response, 'status', { message: 'Verifying response safety...' });
       const rawAnswerText =
         typeof donePayload.answer === 'string' ? donePayload.answer : accumulatedDelta;
-      const firewallScan = await scanOutputWithFirewall(rawAnswerText, fetchImpl);
+      const firewallContext = {
+        userId,
+        workspaceId: access.workspaceId,
+        boardId,
+      };
+      const firewallScan = await scanOutputWithFirewall(rawAnswerText, fetchImpl, firewallContext);
       if (firewallScan.alertTriggered || firewallScan.canaryLeaked) {
         console.warn('[security] prompt-firewall output alert', {
           boardId,
@@ -366,7 +471,7 @@ export async function streamAgentChat(
       const scanJsonField = async <T>(field: T): Promise<T> => {
         if (field === undefined || field === null) return field;
         const serialized = JSON.stringify(field);
-        const scan = await scanOutputWithFirewall(serialized, fetchImpl);
+        const scan = await scanOutputWithFirewall(serialized, fetchImpl, firewallContext);
         if (scan.alertTriggered || scan.canaryLeaked) {
           console.warn('[security] prompt-firewall structured output alert', {
             boardId,
@@ -414,8 +519,14 @@ export async function streamAgentChat(
         ? await scanJsonField(rawUpstreamProposals)
         : undefined;
 
-      if (answerText) {
+      if (streamedDeltaChars === 0 && answerText) {
         writeSse(response, 'delta', { text: answerText });
+      } else if (pendingStreamWindow) {
+        const remainingSafe = redactSecrets(pendingStreamWindow);
+        if (remainingSafe) {
+          writeSse(response, 'delta', { text: remainingSafe });
+        }
+        pendingStreamWindow = '';
       }
       const safeDonePayload: Record<string, unknown> = {
         ...donePayload,
@@ -430,49 +541,42 @@ export async function streamAgentChat(
       };
 
       // Best-effort token & cost usage logging
-      try {
-        const usage =
-          donePayload.usage && typeof donePayload.usage === 'object'
-            ? (donePayload.usage as Record<string, unknown>)
-            : null;
-        const promptTokens =
-          typeof usage?.prompt_tokens === 'number' && usage.prompt_tokens >= 0
-            ? Math.round(usage.prompt_tokens)
-            : Math.max(1, Math.ceil((input.question?.length ?? 0) / 4));
-        const completionTokens =
-          typeof usage?.completion_tokens === 'number' && usage.completion_tokens >= 0
-            ? Math.round(usage.completion_tokens)
-            : Math.max(1, Math.ceil(answerText.length / 4));
-        const provider =
-          typeof donePayload.provider === 'string' && donePayload.provider.trim()
-            ? donePayload.provider.trim().toLowerCase()
-            : (byokConfig?.provider ?? 'unknown');
-        const model =
-          typeof donePayload.model === 'string' && donePayload.model.trim()
-            ? donePayload.model.trim()
-            : (byokConfig?.modelName ?? 'unknown');
-        const estimatedCostUsd = estimateLlmCostUsd(provider, model, promptTokens, completionTokens);
-        await prisma.aiUsageLog.create({
-          data: {
-            workspaceId: access.workspaceId,
-            boardId,
-            userId,
-            provider,
-            model,
-            promptTokens,
-            completionTokens,
-            estimatedCostUsd,
-          },
-        });
-      } catch (usageError) {
-        console.warn('[ai] failed to persist AiUsageLog', {
-          workspaceId: access.workspaceId,
-          boardId,
-          userId,
-          error: usageError instanceof Error ? usageError.message : String(usageError),
-        });
-      }
-      writeSse(response, 'done', safeDonePayload);
+      const usage =
+        donePayload.usage && typeof donePayload.usage === 'object'
+          ? (donePayload.usage as Record<string, unknown>)
+          : null;
+      const hasRealPrompt =
+        typeof usage?.prompt_tokens === 'number' &&
+        Number.isFinite(usage.prompt_tokens) &&
+        usage.prompt_tokens >= 0;
+      const hasRealCompletion =
+        typeof usage?.completion_tokens === 'number' &&
+        Number.isFinite(usage.completion_tokens) &&
+        usage.completion_tokens >= 0;
+      const isEstimatedUsage = !hasRealPrompt || !hasRealCompletion || usage?.is_estimated === true;
+      const promptTokens = hasRealPrompt
+        ? Math.round(usage.prompt_tokens as number)
+        : Math.max(1, Math.ceil((input.question?.length ?? 0) / 4));
+      const completionTokens = hasRealCompletion
+        ? Math.round(usage.completion_tokens as number)
+        : Math.max(1, Math.ceil(answerText.length / 4));
+      const provider =
+        typeof donePayload.provider === 'string' && donePayload.provider.trim()
+          ? donePayload.provider.trim().toLowerCase()
+          : (byokConfig?.provider ?? 'unknown');
+      const model =
+        typeof donePayload.model === 'string' && donePayload.model.trim()
+          ? donePayload.model.trim()
+          : (byokConfig?.modelName ?? 'unknown');
+      const estimatedCostUsd = estimateLlmCostUsd(provider, model, promptTokens, completionTokens);
+
+      safeDonePayload.usage = {
+        prompt_tokens: promptTokens,
+        completion_tokens: completionTokens,
+        total_tokens: promptTokens + completionTokens,
+        is_estimated: isEstimatedUsage,
+      };
+
       const citations = Array.isArray(scannedCitations)
         ? (scannedCitations as Prisma.InputJsonValue)
         : Prisma.JsonNull;
@@ -568,6 +672,36 @@ export async function streamAgentChat(
         },
       );
 
+      try {
+        await prisma.aiUsageLog.create({
+          data: {
+            workspaceId: access.workspaceId,
+            boardId,
+            userId,
+            provider,
+            model,
+            promptTokens,
+            completionTokens,
+            estimatedCostUsd,
+            isEstimated: isEstimatedUsage,
+          },
+        });
+      } catch (usageError) {
+        console.warn('[ai] failed to persist AiUsageLog', {
+          workspaceId: access.workspaceId,
+          boardId,
+          userId,
+          error: usageError instanceof Error ? usageError.message : String(usageError),
+        });
+      }
+
+      // Emit `done` AFTER transaction commit so clients never see a committed answer that was rolled back
+      writeSse(response, 'done', {
+        ...safeDonePayload,
+        conversationId: resolvedConversationId,
+        messageId: assistantMessageId,
+        proposalIds,
+      });
       writeSse(response, 'persisted', {
         conversationId: resolvedConversationId,
         messageId: assistantMessageId,

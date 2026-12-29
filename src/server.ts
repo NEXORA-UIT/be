@@ -26,16 +26,44 @@ try {
     console.log('Native WebSocket realtime started on /realtime');
   });
 
-  const shutdown = async () => {
-    await closeRealtimeWebSocket();
-    await realtime.close();
-    await workers?.close();
-    await closeQueues();
-    await redis.quit();
-    await prisma.$disconnect();
+  let shuttingDown = false;
+  const shutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Received ${signal}, shutting down Nexora API gracefully...`);
+    const forceTimer = setTimeout(() => {
+      console.error('Graceful shutdown timed out after 10s, forcing exit');
+      process.exit(1);
+    }, 10_000);
+    forceTimer.unref();
+
+    try {
+      await new Promise<void>((resolve) => {
+        httpServer.close(() => resolve());
+      });
+      await closeRealtimeWebSocket();
+      await realtime.close();
+      await workers?.close();
+      await closeQueues();
+      await redis.quit();
+      await prisma.$disconnect();
+      clearTimeout(forceTimer);
+      process.exit(0);
+    } catch (err) {
+      console.error('Error during graceful shutdown:', err);
+      clearTimeout(forceTimer);
+      process.exit(1);
+    }
   };
-  process.once('SIGINT', () => void shutdown());
-  process.once('SIGTERM', () => void shutdown());
+  process.once('SIGINT', () => void shutdown('SIGINT'));
+  process.once('SIGTERM', () => void shutdown('SIGTERM'));
+  process.on('unhandledRejection', (reason) => {
+    console.error('[process] unhandledRejection:', reason);
+  });
+  process.on('uncaughtException', (error) => {
+    console.error('[process] uncaughtException:', error);
+    void shutdown('uncaughtException');
+  });
 } catch (error) {
   console.error('Cannot start Nexora API:', error);
   process.exit(1);

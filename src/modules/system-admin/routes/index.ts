@@ -7,6 +7,7 @@ import {
   type Response,
 } from 'express';
 import { z } from 'zod';
+import { redis } from '../../../infrastructure/redis/client.js';
 import { AppError } from '../../../shared/errors/app.error.js';
 import { requireAuth } from '../../auth/middlewares/require-auth.middleware.js';
 import {
@@ -59,14 +60,53 @@ const approveBypassSchema = z.object({
 });
 
 const PANIC_REVOKE_WINDOW_MS = 60_000;
+const PANIC_REVOKE_WINDOW_SECONDS = Math.ceil(PANIC_REVOKE_WINDOW_MS / 1000);
 const PANIC_REVOKE_MAX_REQUESTS = 5;
+const PANIC_REVOKE_REDIS_PREFIX = 'nexora:ratelimit:panic-revoke:';
 const panicRevokeRateMap = new Map<string, number[]>();
 
-function enforcePanicRevokeRateLimit(adminUserId: string): void {
+type PanicRevokeRedisClient = {
+  isReady?: boolean;
+  incr: (key: string) => Promise<number>;
+  expire: (key: string, seconds: number) => Promise<unknown>;
+};
+
+export function resetPanicRevokeRateLimitMemory(): void {
+  panicRevokeRateMap.clear();
+}
+
+export async function enforcePanicRevokeRateLimit(
+  adminUserId: string,
+  redisClient: PanicRevokeRedisClient = redis,
+): Promise<void> {
+  if (redisClient.isReady) {
+    try {
+      const redisKey = `${PANIC_REVOKE_REDIS_PREFIX}${adminUserId}`;
+      const count = await redisClient.incr(redisKey);
+      if (count === 1) {
+        await redisClient.expire(redisKey, PANIC_REVOKE_WINDOW_SECONDS);
+      }
+      if (count > PANIC_REVOKE_MAX_REQUESTS) {
+        throw new AppError(429, 'RATE_LIMIT_EXCEEDED', 'Too many panic-revoke requests');
+      }
+      return;
+    } catch (error) {
+      if (error instanceof AppError) throw error;
+      // Fall through to in-memory TTL fallback when Redis is unavailable
+    }
+  }
+
   const now = Date.now();
-  const timestamps = (panicRevokeRateMap.get(adminUserId) ?? []).filter(
-    (ts) => now - ts < PANIC_REVOKE_WINDOW_MS,
-  );
+  // Prune expired entries across all keys to prevent unbounded Map growth
+  for (const [key, list] of panicRevokeRateMap.entries()) {
+    const active = list.filter((ts) => now - ts < PANIC_REVOKE_WINDOW_MS);
+    if (active.length === 0) {
+      panicRevokeRateMap.delete(key);
+    } else if (active.length !== list.length) {
+      panicRevokeRateMap.set(key, active);
+    }
+  }
+  const timestamps = panicRevokeRateMap.get(adminUserId) ?? [];
   if (timestamps.length >= PANIC_REVOKE_MAX_REQUESTS) {
     throw new AppError(429, 'RATE_LIMIT_EXCEEDED', 'Too many panic-revoke requests');
   }
@@ -181,7 +221,11 @@ systemAdminRouter.patch(
     if (!parsed.success) {
       throw new AppError(400, 'VALIDATION_ERROR', 'isFrozen must be a boolean');
     }
-    const data = await updateWorkspaceFreeze(paramUuid(request, 'id'), parsed.data.isFrozen);
+    const data = await updateWorkspaceFreeze(
+      paramUuid(request, 'id'),
+      parsed.data.isFrozen,
+      request.auth.userId,
+    );
     response.json({ success: true, data });
   }),
 );
@@ -196,10 +240,14 @@ systemAdminRouter.get(
 systemAdminRouter.post(
   '/security/panic-revoke',
   wrap(async (request, response) => {
-    enforcePanicRevokeRateLimit(request.auth.userId);
+    await enforcePanicRevokeRateLimit(request.auth.userId);
     const parsed = panicRevokeSchema.safeParse(request.body);
     if (!parsed.success) {
-      throw new AppError(400, 'VALIDATION_ERROR', 'Confirmation body { confirm: "REVOKE_ALL" } is required');
+      throw new AppError(
+        400,
+        'VALIDATION_ERROR',
+        'Confirmation body { confirm: "REVOKE_ALL" } is required',
+      );
     }
     response.json({
       success: true,
