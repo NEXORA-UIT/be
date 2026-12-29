@@ -4,8 +4,8 @@ const TOKEN_BOUNDARY = String.raw`(?:(?<![A-Za-z0-9])|(?<=\\[nrtbf]|\\u000[9a-dA
 
 // Header of a PEM private key: letters, digits, space, `_`, `-` and CR/LF (raw or JSON-escaped),
 // up to 512 tokens (RSA-OAEP, ENCRYPTED, PGP ... PRIVATE KEY BLOCK, long vendor headers).
-export const PEM_HEADER_PATTERN = String.raw`(?:[A-Za-z0-9 _\r\n]|-(?!-)|\\[rn]){0,512}?`;
-export const PEM_LABEL_SEPARATOR = String.raw`(?:[ \t\r\n]|\\[rn])+`;
+export const PEM_HEADER_PATTERN = String.raw`(?:[A-Za-z0-9 _\t\r\n]|-(?!-)|\\[rnt]){0,512}?`;
+export const PEM_LABEL_SEPARATOR = String.raw`(?:[ \t\r\n]|\\[rnt])`;
 
 // Database / cache / broker URI schemes (case-insensitive, also JSON-escaped `:\/\/`).
 const URI_SCHEMES = String.raw`(?:postgres(?:ql)?(?:\+[a-z][a-z0-9_]*)?|mysql2?|cockroachdb|mariadb|mssql|sqlserver|redis(?:s)?|mongodb(?:\+srv)?|amqps?)`;

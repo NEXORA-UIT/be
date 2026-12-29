@@ -154,6 +154,17 @@ describe('Issue #25 round-3: DLP canary/secret/PEM/URI adversarial checks', () =
     }
   });
 
+  it('uses the same bounded label grammar for complete and streamed PEM', () => {
+    for (const separator of ['\t', '\\t', ' '.repeat(512) + '\\r']) {
+      const input =
+        `-----BEGIN${separator}PRIVATE KEY-----\nSYNTHETIC_BODY\n-----END PRIVATE KEY-----`;
+      assert.equal(redactSecrets(input), '[REDACTED]');
+      for (const chunkSize of [1, 7, 19, 64]) {
+        assert.equal(runStream(input, chunkSize), '[REDACTED]');
+      }
+    }
+  });
+
   it('redacts PEM headers >= 64 chars, with underscores and with raw/escaped CRLF inside', () => {
     const body = 'QUJD'.repeat(40);
     const headers = [

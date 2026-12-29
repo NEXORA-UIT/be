@@ -593,7 +593,7 @@ export const SRS_PROMPT_MAX_CHARS = 12_000;
 
 /** Neutralises any attempt to close/reopen the untrusted-document delimiter from inside the SRS. */
 export function escapeSrsDocument(text: string): string {
-  return text.replace(/<(\/?)\s*untrusted_srs_document(?:\s+[^>]*)?\s*>/gi, '&lt;$1untrusted_srs_document&gt;');
+  return text.replace(/<(\/?)\s*untrusted_srs_document(?:[\s/][^>]*)?>/gi, '&lt;$1untrusted_srs_document&gt;');
 }
 
 export function buildSrsPlannerPrompts(params: {
@@ -716,7 +716,15 @@ export async function generateSrsSprintPlan(
 
   // 4. Prompt Firewall (external sidecar + local baseline guard across user text, RAG document & playbookMarkdown)
   const fetchImpl = options.fetchImpl ?? fetch;
-  const srsTruncated = documentChunksTruncated || combinedText.length > SRS_PROMPT_MAX_CHARS;
+  const warnings: string[] = [];
+  if (documentChunksTruncated) {
+    warnings.push('Only the first 25 chunks of the SRS document were analysed.');
+  }
+  if (combinedText.length > SRS_PROMPT_MAX_CHARS) {
+    warnings.push(
+      `SRS content exceeded ${SRS_PROMPT_MAX_CHARS} characters; only the first ${SRS_PROMPT_MAX_CHARS} were analysed.`,
+    );
+  }
   const firewallContext = {
     userId,
     workspaceId: board.workspaceId,
@@ -1104,12 +1112,6 @@ export async function generateSrsSprintPlan(
     playbookTemplate: board.playbookTemplate,
     targetList: { id: targetList.id, name: targetList.name },
     proposals: createdProposals,
-    ...(srsTruncated
-      ? {
-          warnings: [
-            `SRS content exceeded ${SRS_PROMPT_MAX_CHARS} characters; only the first ${SRS_PROMPT_MAX_CHARS} were analysed.`,
-          ],
-        }
-      : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
   };
 }
