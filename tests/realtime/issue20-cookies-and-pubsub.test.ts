@@ -101,15 +101,28 @@ describe('Issue #20 HttpOnly Refresh Cookies & 2-Instance Redis Pub/Sub Socket.I
       assert.ok(/SameSite=Lax/i.test(setCookieHeader), 'Expected SameSite=Lax attribute');
 
       const cookiePair = setCookieHeader.split(';')[0]!;
+      // Express 5: cookie-only refresh with NO request body (undefined) must succeed
       const refreshRes = await fetch(`${baseUrl}/api/v1/auth/refresh`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
-        body: JSON.stringify({}),
+        headers: { Cookie: cookiePair },
       });
       assert.equal(refreshRes.status, 200);
       const refreshBody = (await refreshRes.json()) as { data?: { accessToken?: string } };
       const refreshedCookie = refreshRes.headers.get('set-cookie') ?? '';
       assert.ok(refreshedCookie.includes(`${REFRESH_TOKEN_COOKIE_NAME}=`));
+
+      // Failed refresh with an explicit bad bodyToken must NOT clear a valid HttpOnly cookie
+      const badBodyRefreshRes = await fetch(`${baseUrl}/api/v1/auth/refresh`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: refreshedCookie.split(';')[0]! },
+        body: JSON.stringify({ refreshToken: 'bad-explicit-body-token' }),
+      });
+      assert.equal(badBodyRefreshRes.status, 401);
+      assert.equal(
+        badBodyRefreshRes.headers.get('set-cookie'),
+        null,
+        'Failed refresh using explicit bodyToken must not clear existing HttpOnly cookie',
+      );
 
       const logoutRes = await fetch(`${baseUrl}/api/v1/auth/logout`, {
         method: 'POST',
@@ -260,6 +273,37 @@ describe('Issue #20 HttpOnly Refresh Cookies & 2-Instance Redis Pub/Sub Socket.I
         0,
         'Bystander must not receive user-scoped proposal event',
       );
+
+      // Negative assertion: unauthorized board:join returns BOARD_FORBIDDEN
+      const joinAck = await new Promise<{ ok: boolean; code?: string }>((resolve) => {
+        bystanderClient!.emit(
+          'board:join',
+          { boardId: randomUUID() },
+          (ack: { ok: boolean; code?: string }) => resolve(ack),
+        );
+      });
+      assert.equal(joinAck.ok, false);
+      assert.equal(joinAck.code, 'BOARD_FORBIDDEN');
+
+      // Negative assertion: invalid JWT is rejected with AUTH_INVALID
+      const badClient = createSocketClient(`http://127.0.0.1:${addr2.port}`, {
+        path: '/realtime/socket.io',
+        transports: ['websocket'],
+        auth: { token: 'invalid.jwt.token' },
+        extraHeaders: { origin: 'http://localhost:5173' },
+      });
+      try {
+        const errCode = await new Promise<string>((resolve, reject) => {
+          const t = setTimeout(() => reject(new Error('Expected connect_error')), 5_000);
+          badClient.once('connect_error', (err) => {
+            clearTimeout(t);
+            resolve(err.message);
+          });
+        });
+        assert.equal(errCode, 'AUTH_INVALID');
+      } finally {
+        badClient.disconnect();
+      }
     } finally {
       client2?.disconnect();
       bystanderClient?.disconnect();

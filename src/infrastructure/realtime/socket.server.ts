@@ -2,6 +2,7 @@ import type { Server as HttpServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { createAdapter } from '@socket.io/redis-adapter';
 import { Server, type Socket } from 'socket.io';
+import { parseAllowedOrigins } from '../../app.js';
 import { redis } from '../redis/client.js';
 import { prisma } from '../database/prisma.js';
 import { requireBoardAccess } from '../../shared/authorization/access.service.js';
@@ -64,7 +65,8 @@ function socketError(code: string) {
 }
 
 function isAllowedOrigin(origin: string | undefined, allowedOrigins: Set<string>) {
-  return !origin || allowedOrigins.has(origin);
+  if (!origin) return true;
+  return allowedOrigins.has(origin.replace(/\/+$/, ''));
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -146,15 +148,11 @@ async function sendWorkspaceChange(
 
 export async function attachSocketServer(httpServer: HttpServer) {
   const allowedOrigins = new Set(
-    (
-      process.env.SOCKET_ALLOWED_ORIGINS ??
-      process.env.CORS_ORIGINS ??
-      process.env.FRONTEND_URL ??
-      'http://localhost:5173,http://127.0.0.1:5173'
-    )
-      .split(',')
-      .map((origin) => origin.trim())
-      .filter(Boolean),
+    parseAllowedOrigins(
+      process.env.SOCKET_ALLOWED_ORIGINS?.trim() ||
+        process.env.CORS_ORIGINS?.trim() ||
+        process.env.FRONTEND_URL?.trim(),
+    ),
   );
   const publisher = redis.duplicate();
   const subscriber = redis.duplicate();
@@ -210,7 +208,10 @@ export async function attachSocketServer(httpServer: HttpServer) {
       Math.max(0, expiresInMs),
     );
     expiryTimer.unref();
-    typedSocket.once('disconnect', () => clearTimeout(expiryTimer));
+    typedSocket.once('disconnect', () => {
+      clearTimeout(expiryTimer);
+      typedSocket.data.boardIntentSeq.clear();
+    });
 
     typedSocket.on('board:join', async (input, acknowledge) => {
       if (typeof acknowledge !== 'function') return;
@@ -235,6 +236,12 @@ export async function attachSocketServer(httpServer: HttpServer) {
           return;
         }
         await typedSocket.join(BOARD_ROOM(boardId));
+        // Re-check after async join() in case board:leave arrived while Redis adapter was subscribing
+        if (!typedSocket.connected || typedSocket.data.boardIntentSeq.get(boardId) !== nextSeq) {
+          await typedSocket.leave(BOARD_ROOM(boardId));
+          acknowledge({ ok: false, code: 'JOIN_SUPERSEDED' });
+          return;
+        }
         acknowledge({ ok: true, data: { boardId } });
       } catch {
         acknowledge({ ok: false, code: 'BOARD_FORBIDDEN' });

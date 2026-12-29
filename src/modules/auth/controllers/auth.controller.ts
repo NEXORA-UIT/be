@@ -103,7 +103,10 @@ export async function refreshController(request: Request, response: Response) {
     setRefreshTokenCookie(response, tokens.refreshToken);
     response.status(200).json({ success: true, data: tokens });
   } catch (error) {
-    clearRefreshTokenCookie(response);
+    // Only clear the HttpOnly cookie if the failed refresh actually used the cookie (not an explicit bodyToken)
+    if (!bodyToken && cookieToken) {
+      clearRefreshTokenCookie(response);
+    }
     throw error;
   }
 }

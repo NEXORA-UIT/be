@@ -19,10 +19,10 @@ describe('WS-1 Backend Foundations', () => {
     const prevKeys = process.env.OAUTH_TOKEN_ENCRYPTION_KEYS;
     const prevKid = process.env.OAUTH_TOKEN_ENCRYPTION_KEY_ID;
     try {
-      delete process.env.OAUTH_TOKEN_ENCRYPTION_KEYS;
+      delete process.env.OAUTH_TOKEN_ENCRYPTION_KEY;
       process.env.OAUTH_TOKEN_ENCRYPTION_KEY_ID = 'k-primary';
-      process.env.OAUTH_TOKEN_ENCRYPTION_KEY =
-        '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+      process.env.OAUTH_TOKEN_ENCRYPTION_KEYS =
+        'k-primary=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
       const token = 'gho_test_secret_token_12345';
       const encrypted = encryptSecret(token);
 
@@ -77,9 +77,14 @@ describe('WS-1 Backend Foundations', () => {
       assert.ok(newCiphertext.startsWith('v1:k2:'));
       assert.equal(decryptSecret(newCiphertext), 'secret-from-k2');
 
-      // 4. Fail-fast when explicit KEY_ID is missing from keyring (even if legacy key is set)
+      // 4. Fail-fast when explicit KEY_ID is missing from keyring (both with and without OAUTH_TOKEN_ENCRYPTION_KEYS)
       process.env.OAUTH_TOKEN_ENCRYPTION_KEY = k1Hex;
       process.env.OAUTH_TOKEN_ENCRYPTION_KEY_ID = 'k-missing';
+      assert.throws(
+        () => validateEncryptionKeyring(),
+        /was not found in OAUTH_TOKEN_ENCRYPTION_KEYS/,
+      );
+      delete process.env.OAUTH_TOKEN_ENCRYPTION_KEYS;
       assert.throws(
         () => validateEncryptionKeyring(),
         /was not found in OAUTH_TOKEN_ENCRYPTION_KEYS/,

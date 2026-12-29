@@ -313,19 +313,26 @@ export async function broadcastAiProposalUpdated(
       },
     });
     if (board) {
-      const owners = await prisma.workspaceMembership.findMany({
-        where: { workspaceId: board.workspaceId, role: 'OWNER', endedAt: null },
-        select: { userId: true },
+      const activeWorkspaceMembers = await prisma.workspaceMembership.findMany({
+        where: { workspaceId: board.workspaceId, endedAt: null },
+        select: { userId: true, role: true },
       });
-      const ownerIds = new Set(owners.map((o) => o.userId));
-      const memberIds = new Set(board.memberships.map((m) => m.userId));
+      const activeWsUserIds = new Set(activeWorkspaceMembers.map((m) => m.userId));
+      const ownerIds = new Set(
+        activeWorkspaceMembers.filter((m) => m.role === 'OWNER').map((o) => o.userId),
+      );
+      const activeBoardMemberIds = new Set(
+        board.memberships.filter((m) => activeWsUserIds.has(m.userId)).map((m) => m.userId),
+      );
 
       for (const m of board.memberships) {
-        if (m.role === 'PM') recipients.add(m.userId);
+        if (m.role === 'PM' && activeWsUserIds.has(m.userId)) {
+          recipients.add(m.userId);
+        }
       }
       for (const oid of ownerIds) recipients.add(oid);
-      // Only notify requestedBy if they still have active board membership or workspace ownership
-      if (memberIds.has(requestedBy) || ownerIds.has(requestedBy)) {
+      // Only notify requestedBy if they still have active board + workspace membership or ownership
+      if (activeBoardMemberIds.has(requestedBy) || ownerIds.has(requestedBy)) {
         recipients.add(requestedBy);
       }
     }

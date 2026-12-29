@@ -10,7 +10,10 @@ export const registerSchema = z.strictObject({
 });
 
 export const loginSchema = z.strictObject({ email, password: z.string().min(1) });
-export const refreshSchema = z.strictObject({ refreshToken: z.string().min(1).optional() });
+export const refreshSchema = z.preprocess(
+  (value) => (value === undefined ? {} : value),
+  z.strictObject({ refreshToken: z.string().min(1).optional() }),
+);
 export const changePasswordSchema = z.strictObject({
   oldPassword: z.string().min(1),
   newPassword: password,

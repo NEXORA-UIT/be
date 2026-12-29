@@ -74,8 +74,9 @@ function resolveKeyring(): { activeKid: string; keys: Map<string, Buffer> } {
 
   const primaryConfigured = process.env.OAUTH_TOKEN_ENCRYPTION_KEY?.trim();
   if (primaryConfigured) {
-    // Only bind legacy OAUTH_TOKEN_ENCRYPTION_KEY under 'default' (or when no keyring & no explicit mismatch)
-    if (!rawKeyring && !keys.has(activeKid)) {
+    // Only bind legacy OAUTH_TOKEN_ENCRYPTION_KEY under 'default' when no explicit custom KEY_ID is requested.
+    // Never silently stamp legacy key with a custom OAUTH_TOKEN_ENCRYPTION_KEY_ID!
+    if (!rawKeyring && !explicitKid && !keys.has(activeKid)) {
       keys.set(activeKid, deriveKeyBuffer(primaryConfigured));
     } else if (!keys.has('default')) {
       keys.set('default', deriveKeyBuffer(primaryConfigured));
