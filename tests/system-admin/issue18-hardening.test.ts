@@ -1,9 +1,15 @@
-import 'dotenv/config';
+﻿import 'dotenv/config';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import http, { type Server } from 'node:http';
 import { after, before, describe, it } from 'node:test';
 import { SystemRole, UserStatus } from '@prisma/client';
+import { WebSocket as WsClient } from 'ws';
+import { issueTokens } from '../../src/modules/auth/services/token.service.js';
+import {
+  closeRealtimeWebSocket,
+  initRealtimeWebSocket,
+} from '../../src/infrastructure/websocket/websocket.server.js';
 import type { Response as ExpressResponse } from 'express';
 import { app, parseAllowedOrigins } from '../../src/app.js';
 import { prisma } from '../../src/infrastructure/database/prisma.js';
@@ -168,7 +174,7 @@ describe('Issue #18 Hardening, Audit Logs, DLP Attribution, Pricing & SSE Commit
 
     // Wildcard '*' must be rejected when credentials: true is active, and prod has no localhost fallback
     assert.throws(() => parseAllowedOrigins('*', 'development'), /wildcard/i);
-    assert.deepEqual(parseAllowedOrigins(undefined, 'production'), []);
+    assert.deepEqual(parseAllowedOrigins('', 'production'), []);
     assert.deepEqual(parseAllowedOrigins('https://app.nexora.vn/', 'production'), [
       'https://app.nexora.vn',
     ]);
@@ -463,5 +469,65 @@ describe('Issue #18 Hardening, Audit Logs, DLP Attribution, Pricing & SSE Commit
       if (prevUrl === undefined) delete process.env.AI_SERVICE_URL;
       else process.env.AI_SERVICE_URL = prevUrl;
     }
+  });
+
+  it('panic-revoke returns HTTP 400 for invalid body BEFORE consuming the rate limiter', async () => {
+    const admin = await prisma.user.create({
+      data: {
+        email: `sysadmin-400-${randomUUID()}@issue18.test`,
+        fullName: 'Panic 400 Admin',
+        systemRole: SystemRole.SYSTEM_ADMIN,
+      },
+    });
+    userIds.push(admin.id);
+    auditActorIds.push(admin.id);
+    const { accessToken } = await issueTokens(admin.id);
+    const redisKey = `nexora:ratelimit:panic-revoke:${admin.id}`;
+    resetPanicRevokeRateLimitMemory();
+    if (!redis.isOpen) await redis.connect();
+    await redis.del(redisKey);
+
+    for (let i = 0; i < 8; i += 1) {
+      const res = await fetch(`${baseUrl}/api/v1/system-admin/security/panic-revoke`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirm: 'nope' }),
+      });
+      assert.equal(res.status, 400, `attempt ${i + 1} must be 400, not 429`);
+    }
+    assert.equal(await redis.get(redisKey), null, 'invalid requests must not touch the limiter');
+  });
+
+  it('closeRealtimeWebSocket terminates half-open WS clients within the grace window', async () => {
+    const user = await prisma.user.create({
+      data: { email: `ws-shutdown-${randomUUID()}@issue18.test`, fullName: 'WS Shutdown' },
+    });
+    userIds.push(user.id);
+    const { accessToken } = await issueTokens(user.id);
+    const wsHttp = http.createServer();
+    wsHttp.listen(0);
+    await new Promise<void>((resolve) => wsHttp.once('listening', resolve));
+    const addr = wsHttp.address();
+    if (!addr || typeof addr === 'string') throw new Error('bind failed');
+    initRealtimeWebSocket(wsHttp);
+
+    const client = new WsClient(`ws://127.0.0.1:${addr.port}/realtime?token=${accessToken}`);
+    await new Promise<void>((resolve, reject) => {
+      client.once('open', () => resolve());
+      client.once('error', reject);
+    });
+    // Half-open: stop reading so the server's close frame is never answered.
+    (client as unknown as { _socket: { pause: () => void } })._socket.pause();
+    const serverClosed = new Promise<void>((resolve) => wsHttp.once('close', () => resolve()));
+
+    const started = Date.now();
+    await closeRealtimeWebSocket(300);
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed < 3_000, `shutdown took ${elapsed}ms; half-open socket must be terminated`);
+
+    client.terminate();
+    wsHttp.close();
+    wsHttp.closeAllConnections();
+    await serverClosed;
   });
 });

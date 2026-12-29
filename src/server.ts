@@ -1,4 +1,4 @@
-import { app } from './app.js';
+﻿import { app } from './app.js';
 import { createServer } from 'node:http';
 import { appConfig } from './config/app.config.js';
 import { redis } from './infrastructure/redis/client.js';
@@ -38,27 +38,22 @@ try {
     forceTimer.unref();
 
     try {
-      // 1. Stop accepting new HTTP connections and close realtime servers (bounded to 3s)
+      // 1. Stop accepting new HTTP connections and close realtime servers under ONE shared
+      //    grace deadline (3s). Sockets still open after that are destroyed (WS are terminated
+      //    inside closeRealtimeWebSocket), leaving the rest of the budget for BullMQ workers.
       const httpClosed = new Promise<void>((resolve) => {
         httpServer.close(() => resolve());
       });
-      await Promise.race([
-        Promise.allSettled([closeRealtimeWebSocket(), realtime.close()]),
-        new Promise<void>((resolve) => {
-          const t = setTimeout(resolve, 3_000);
-          t.unref();
-        }),
-      ]);
       httpServer.closeIdleConnections?.();
+      const graceDeadline = new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, 3_000);
+        t.unref();
+      });
       await Promise.race([
-        httpClosed,
-        new Promise<void>((resolve) => {
-          const t = setTimeout(resolve, 3_000);
-          t.unref();
-        }),
+        Promise.allSettled([closeRealtimeWebSocket(1_500), realtime.close(), httpClosed]),
+        graceDeadline,
       ]);
       httpServer.closeAllConnections?.();
-
       // 2. Drain BullMQ workers BEFORE closing Redis/Prisma (workers.close() already closes queues)
       let hadError = false;
       try {

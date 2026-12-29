@@ -1,4 +1,4 @@
-import type { Server as HttpServer } from 'node:http';
+﻿import type { Server as HttpServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { createAdapter } from '@socket.io/redis-adapter';
 import { Server, type Socket } from 'socket.io';
@@ -358,7 +358,24 @@ export async function attachSocketServer(httpServer: HttpServer) {
     close: async () => {
       unregisterGateway();
       await new Promise<void>((resolve) => io.close(() => resolve()));
-      await Promise.all([publisher.quit(), subscriber.quit()]);
+      // Bound Redis adapter teardown: fall back to disconnect() if quit() hangs.
+      await Promise.all(
+        [publisher, subscriber].map(async (client) => {
+          let timer: NodeJS.Timeout | undefined;
+          try {
+            await Promise.race([
+              client.quit(),
+              new Promise<never>((_, reject) => {
+                timer = setTimeout(() => reject(new Error('redis quit timeout')), 1_500);
+              }),
+            ]);
+          } catch {
+            client.destroy?.();
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+        }),
+      );
     },
   };
 }

@@ -1,4 +1,4 @@
-import { SystemRole, UserStatus } from '@prisma/client';
+﻿import { SystemRole, UserStatus } from '@prisma/client';
 import {
   Router,
   type NextFunction,
@@ -93,7 +93,7 @@ export async function enforcePanicRevokeRateLimit(
         arguments: [String(PANIC_REVOKE_WINDOW_SECONDS)],
       });
       const count = Number(rawCount);
-      if (!Number.isFinite(count)) {
+      if (!Number.isSafeInteger(count) || count < 1) {
         throw new Error(`Unexpected non-numeric Redis rate limit count: ${String(rawCount)}`);
       }
       if (count > PANIC_REVOKE_MAX_REQUESTS) {

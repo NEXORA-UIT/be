@@ -1,4 +1,4 @@
-import type { IncomingMessage, Server } from 'node:http';
+﻿import type { IncomingMessage, Server } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { randomUUID } from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -298,13 +298,18 @@ function runHeartbeat(): void {
   }
 }
 
-export function closeRealtimeWebSocket(): Promise<void> {
+export function closeRealtimeWebSocket(graceMs = 1_000): Promise<void> {
   if (heartbeatTimer) {
     clearInterval(heartbeatTimer);
     heartbeatTimer = null;
   }
 
-  for (const [socket] of connectionRegistry.getAllEntries()) {
+  // Keep refs to every open socket (registry + wss.clients) so hung peers can be terminated.
+  const sockets = new Set<WebSocket>();
+  for (const [socket] of connectionRegistry.getAllEntries()) sockets.add(socket);
+  for (const client of wss?.clients ?? []) sockets.add(client);
+
+  for (const socket of sockets) {
     try {
       socket.close(1001, 'SERVER_SHUTDOWN');
     } catch {
@@ -313,14 +318,27 @@ export function closeRealtimeWebSocket(): Promise<void> {
     connectionRegistry.unregister(socket);
   }
 
+  const server = wss;
+  if (!server) return Promise.resolve();
+
   return new Promise((resolve) => {
-    if (!wss) {
-      resolve();
-      return;
-    }
-    wss.close(() => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(graceTimer);
       wss = null;
       resolve();
-    });
+    };
+    // Peers that never complete the close handshake are force-terminated after the grace period
+    // (ws default closeTimeout is 30s, which would outlive the process shutdown budget).
+    const graceTimer = setTimeout(() => {
+      for (const socket of sockets) {
+        if (socket.readyState !== WebSocket.CLOSED) socket.terminate();
+      }
+      setTimeout(finish, 50).unref();
+    }, graceMs);
+    graceTimer.unref();
+    server.close(finish);
   });
 }

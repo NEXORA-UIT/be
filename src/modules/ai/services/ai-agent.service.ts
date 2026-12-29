@@ -1,4 +1,4 @@
-import { AiActionType, AiMessageRole, AiProposalStatus, BoardRole, Prisma } from '@prisma/client';
+﻿import { AiActionType, AiMessageRole, AiProposalStatus, BoardRole, Prisma } from '@prisma/client';
 import type { Response } from 'express';
 import { prisma } from '../../../infrastructure/database/prisma.js';
 import { requireBoardAccess } from '../../../shared/authorization/access.service.js';
@@ -633,7 +633,9 @@ export async function streamAgentChat(
           workspaceId: access.workspaceId,
           boardId,
           userId,
-          error: usageError instanceof Error ? usageError.message : String(usageError),
+          error: redactSecrets(
+            usageError instanceof Error ? usageError.message : String(usageError),
+          ),
         });
       }
 
