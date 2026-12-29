@@ -1,4 +1,4 @@
-﻿import { app } from './app.js';
+import { app } from './app.js';
 import { createServer } from 'node:http';
 import { appConfig } from './config/app.config.js';
 import { redis } from './infrastructure/redis/client.js';

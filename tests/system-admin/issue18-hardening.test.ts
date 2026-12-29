@@ -1,4 +1,4 @@
-﻿import 'dotenv/config';
+import 'dotenv/config';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import http, { type Server } from 'node:http';
@@ -483,19 +483,28 @@ describe('Issue #18 Hardening, Audit Logs, DLP Attribution, Pricing & SSE Commit
     auditActorIds.push(admin.id);
     const { accessToken } = await issueTokens(admin.id);
     const redisKey = `nexora:ratelimit:panic-revoke:${admin.id}`;
-    resetPanicRevokeRateLimitMemory();
-    if (!redis.isOpen) await redis.connect();
-    await redis.del(redisKey);
+    const wasOpen = redis.isOpen;
+    if (!wasOpen) await redis.connect();
+    try {
+      resetPanicRevokeRateLimitMemory();
+      await redis.del(redisKey);
 
-    for (let i = 0; i < 8; i += 1) {
-      const res = await fetch(`${baseUrl}/api/v1/system-admin/security/panic-revoke`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ confirm: 'nope' }),
-      });
-      assert.equal(res.status, 400, `attempt ${i + 1} must be 400, not 429`);
+      for (let i = 0; i < 8; i += 1) {
+        const res = await fetch(`${baseUrl}/api/v1/system-admin/security/panic-revoke`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ confirm: 'nope' }),
+        });
+        assert.equal(res.status, 400, `attempt ${i + 1} must be 400, not 429`);
+      }
+      assert.equal(await redis.get(redisKey), null, 'invalid requests must not touch the limiter');
+    } finally {
+      try {
+        await redis.del(redisKey);
+      } finally {
+        if (!wasOpen && redis.isOpen) await redis.quit();
+      }
     }
-    assert.equal(await redis.get(redisKey), null, 'invalid requests must not touch the limiter');
   });
 
   it('closeRealtimeWebSocket terminates half-open WS clients within the grace window', async () => {
