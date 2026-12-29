@@ -227,7 +227,7 @@ export async function listAdminWorkspaces(params: {
 export async function updateWorkspaceFreeze(
   workspaceId: string,
   isFrozen: boolean,
-  adminUserId?: string,
+  adminUserId: string,
 ) {
   const existing = await prisma.workspace.findUnique({
     where: { id: workspaceId },
@@ -241,17 +241,15 @@ export async function updateWorkspaceFreeze(
       data: { isFrozen },
       select: { id: true, name: true, isFrozen: true, archivedAt: true, updatedAt: true },
     });
-    if (adminUserId) {
-      await tx.systemAuditLog.create({
-        data: {
-          actorUserId: adminUserId,
-          action: isFrozen ? 'WORKSPACE_FROZEN' : 'WORKSPACE_UNFROZEN',
-          targetType: 'WORKSPACE',
-          targetId: workspaceId,
-          metadata: { isFrozen, workspaceName: workspace.name },
-        },
-      });
-    }
+    await tx.systemAuditLog.create({
+      data: {
+        actorUserId: adminUserId,
+        action: isFrozen ? 'WORKSPACE_FROZEN' : 'WORKSPACE_UNFROZEN',
+        targetType: 'WORKSPACE',
+        targetId: workspaceId,
+        metadata: { isFrozen, workspaceName: workspace.name },
+      },
+    });
     return workspace;
   });
 
@@ -380,6 +378,19 @@ export async function panicRevokeAllTokens(
         });
         sessionCount = sessionResult.count;
       }
+      await tx.systemAuditLog.create({
+        data: {
+          actorUserId,
+          action: 'PANIC_REVOKE_ALL_TOKENS',
+          targetType: 'SYSTEM',
+          targetId: 'global',
+          metadata: {
+            revokedGithubTokens: githubResult.count,
+            revokedOAuthTokens: oauthResult.count,
+            revokedSessions: sessionCount,
+          },
+        },
+      });
       return {
         githubCount: githubResult.count,
         oauthCount: oauthResult.count,
@@ -408,22 +419,6 @@ export async function panicRevokeAllTokens(
     actionTaken: 'REVOKED',
     summary: `Panic revoke executed: ${githubCount} GitHub tokens, ${oauthCount} OAuth tokens, ${revokedSessions} sessions revoked`,
   });
-
-  await prisma.systemAuditLog
-    .create({
-      data: {
-        actorUserId,
-        action: 'PANIC_REVOKE_ALL_TOKENS',
-        targetType: 'SYSTEM',
-        targetId: 'global',
-        metadata: {
-          revokedGithubTokens: githubCount,
-          revokedOAuthTokens: oauthCount,
-          revokedSessions,
-        },
-      },
-    })
-    .catch(() => undefined);
 
   return {
     revokedGithubTokens: githubCount,

@@ -38,17 +38,34 @@ try {
     forceTimer.unref();
 
     try {
-      await new Promise<void>((resolve) => {
+      // Initiate HTTP close first (stops accepting new connections) without awaiting yet,
+      // then close WS/Socket.IO & idle connections so active sockets do not deadlock httpServer.close().
+      const httpClosed = new Promise<void>((resolve) => {
         httpServer.close(() => resolve());
       });
-      await closeRealtimeWebSocket();
-      await realtime.close();
-      await workers?.close();
-      await closeQueues();
-      await redis.quit();
-      await prisma.$disconnect();
+      await Promise.allSettled([closeRealtimeWebSocket(), realtime.close()]);
+      httpServer.closeIdleConnections?.();
+      await Promise.race([
+        httpClosed,
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 3_000);
+          t.unref();
+        }),
+      ]);
+      httpServer.closeAllConnections?.();
+
+      const results = await Promise.allSettled([
+        workers?.close(),
+        closeQueues(),
+        redis.isOpen ? redis.quit() : Promise.resolve(),
+        prisma.$disconnect(),
+      ]);
+      const failed = results.filter((r) => r.status === 'rejected');
+      if (failed.length > 0) {
+        console.error('Errors during graceful shutdown:', failed);
+      }
       clearTimeout(forceTimer);
-      process.exit(0);
+      process.exit(failed.length > 0 ? 1 : 0);
     } catch (err) {
       console.error('Error during graceful shutdown:', err);
       clearTimeout(forceTimer);

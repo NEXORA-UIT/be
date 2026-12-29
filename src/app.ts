@@ -11,14 +11,33 @@ import { realtimeMutationMiddleware } from './infrastructure/realtime/realtime-m
 export const app = express();
 app.set('trust proxy', 1);
 
-const allowedOrigins = (
-  process.env.CORS_ORIGINS ??
-  process.env.FRONTEND_URL ??
-  'http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000'
-)
-  .split(',')
-  .map((o) => o.trim())
-  .filter(Boolean);
+export function parseAllowedOrigins(
+  rawOrigins: string | undefined = process.env.CORS_ORIGINS ?? process.env.FRONTEND_URL,
+  nodeEnv: string | undefined = process.env.NODE_ENV,
+): string[] {
+  const isProd = nodeEnv === 'production';
+  const source =
+    rawOrigins?.trim() ||
+    (isProd ? '' : 'http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000');
+  const origins = source
+    .split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  if (origins.includes('*')) {
+    throw new Error(
+      'CORS_ORIGINS cannot contain wildcard "*" when credentials: true is enabled; specify explicit origins.',
+    );
+  }
+  return origins;
+}
+
+function parsePositiveInt(raw: string | undefined, fallback: number): number {
+  if (!raw || !raw.trim()) return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
+
+const allowedOrigins = parseAllowedOrigins();
 
 app.use(
   helmet({
@@ -30,7 +49,8 @@ app.use(
 app.use(
   cors({
     origin(origin, callback) {
-      if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
+      const normalized = origin ? origin.replace(/\/+$/, '') : origin;
+      if (!normalized || allowedOrigins.includes(normalized)) {
         callback(null, true);
         return;
       }
@@ -41,22 +61,28 @@ app.use(
     allowedHeaders: [
       'Content-Type',
       'Authorization',
+      'Idempotency-Key',
       'X-Idempotency-Key',
       'X-Internal-Service-Key',
+      'x-file-name-b64',
+      'x-file-name',
     ],
+    exposedHeaders: ['Content-Disposition'],
   }),
 );
 
 app.use(cookieParser());
 
 const globalApiRateLimiter = rateLimit({
-  windowMs: Number(process.env.RATE_LIMIT_WINDOW_MS ?? 60_000),
-  limit: Number(process.env.RATE_LIMIT_MAX_REQUESTS ?? 300),
+  windowMs: parsePositiveInt(process.env.RATE_LIMIT_WINDOW_MS, 60_000),
+  limit: parsePositiveInt(process.env.RATE_LIMIT_MAX_REQUESTS, 300),
   standardHeaders: 'draft-7',
   legacyHeaders: false,
-  skip: () =>
+  skip: (request) =>
     process.env.NODE_ENV === 'test' ||
-    process.env.DISABLE_GLOBAL_RATE_LIMIT?.toLowerCase() === 'true',
+    process.env.DISABLE_GLOBAL_RATE_LIMIT?.toLowerCase() === 'true' ||
+    request.path.startsWith('/internal/') ||
+    request.path.startsWith('/github/webhooks'),
   message: {
     success: false,
     error: {

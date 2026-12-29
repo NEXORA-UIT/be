@@ -63,12 +63,18 @@ const PANIC_REVOKE_WINDOW_MS = 60_000;
 const PANIC_REVOKE_WINDOW_SECONDS = Math.ceil(PANIC_REVOKE_WINDOW_MS / 1000);
 const PANIC_REVOKE_MAX_REQUESTS = 5;
 const PANIC_REVOKE_REDIS_PREFIX = 'nexora:ratelimit:panic-revoke:';
+const PANIC_REVOKE_LUA_SCRIPT = `
+local count = redis.call('INCR', KEYS[1])
+if count == 1 or redis.call('TTL', KEYS[1]) < 0 then
+  redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+end
+return count
+`;
 const panicRevokeRateMap = new Map<string, number[]>();
 
 type PanicRevokeRedisClient = {
   isReady?: boolean;
-  incr: (key: string) => Promise<number>;
-  expire: (key: string, seconds: number) => Promise<unknown>;
+  eval: (script: string, options: { keys: string[]; arguments: string[] }) => Promise<unknown>;
 };
 
 export function resetPanicRevokeRateLimitMemory(): void {
@@ -82,18 +88,32 @@ export async function enforcePanicRevokeRateLimit(
   if (redisClient.isReady) {
     try {
       const redisKey = `${PANIC_REVOKE_REDIS_PREFIX}${adminUserId}`;
-      const count = await redisClient.incr(redisKey);
-      if (count === 1) {
-        await redisClient.expire(redisKey, PANIC_REVOKE_WINDOW_SECONDS);
-      }
-      if (count > PANIC_REVOKE_MAX_REQUESTS) {
+      const rawCount = await redisClient.eval(PANIC_REVOKE_LUA_SCRIPT, {
+        keys: [redisKey],
+        arguments: [String(PANIC_REVOKE_WINDOW_SECONDS)],
+      });
+      const count = Number(rawCount);
+      if (Number.isFinite(count) && count > PANIC_REVOKE_MAX_REQUESTS) {
         throw new AppError(429, 'RATE_LIMIT_EXCEEDED', 'Too many panic-revoke requests');
       }
       return;
     } catch (error) {
       if (error instanceof AppError) throw error;
-      // Fall through to in-memory TTL fallback when Redis is unavailable
+      console.warn(
+        '[security] panic-revoke Redis rate limiter failed; falling back to in-memory map',
+        {
+          adminUserId,
+          error: error instanceof Error ? error.message : String(error),
+        },
+      );
     }
+  } else {
+    console.warn(
+      '[security] Redis not ready; using in-memory fallback for panic-revoke rate limiter',
+      {
+        adminUserId,
+      },
+    );
   }
 
   const now = Date.now();
@@ -240,7 +260,6 @@ systemAdminRouter.get(
 systemAdminRouter.post(
   '/security/panic-revoke',
   wrap(async (request, response) => {
-    await enforcePanicRevokeRateLimit(request.auth.userId);
     const parsed = panicRevokeSchema.safeParse(request.body);
     if (!parsed.success) {
       throw new AppError(
@@ -249,6 +268,7 @@ systemAdminRouter.post(
         'Confirmation body { confirm: "REVOKE_ALL" } is required',
       );
     }
+    await enforcePanicRevokeRateLimit(request.auth.userId);
     response.json({
       success: true,
       data: await panicRevokeAllTokens(request.auth.userId, {

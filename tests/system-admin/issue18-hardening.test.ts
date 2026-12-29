@@ -5,7 +5,7 @@ import http, { type Server } from 'node:http';
 import { after, before, describe, it } from 'node:test';
 import { SystemRole, UserStatus } from '@prisma/client';
 import type { Response as ExpressResponse } from 'express';
-import { app } from '../../src/app.js';
+import { app, parseAllowedOrigins } from '../../src/app.js';
 import { prisma } from '../../src/infrastructure/database/prisma.js';
 import { redis } from '../../src/infrastructure/redis/client.js';
 import {
@@ -143,42 +143,63 @@ describe('Issue #18 Hardening, Audit Logs, DLP Attribution, Pricing & SSE Commit
     const body2 = (await res2.json()) as { status: string; service: string };
     assert.equal(body2.status, 'ok');
     assert.equal(body2.service, 'nexora-api');
+
+    // CORS preflight verifies Idempotency-Key, x-file-name-b64, x-file-name & Content-Disposition
+    const preflight = await fetch(`${baseUrl}/api/v1/health`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'http://localhost:5173',
+        'Access-Control-Request-Method': 'POST',
+        'Access-Control-Request-Headers': 'Idempotency-Key, x-file-name-b64, x-file-name',
+      },
+    });
+    assert.equal(preflight.status, 204);
+    const allowHeaders = (
+      preflight.headers.get('access-control-allow-headers') ?? ''
+    ).toLowerCase();
+    assert.ok(allowHeaders.includes('idempotency-key'));
+    assert.ok(allowHeaders.includes('x-file-name-b64'));
+    assert.ok(allowHeaders.includes('x-file-name'));
+    assert.ok(
+      (preflight.headers.get('access-control-expose-headers') ?? '')
+        .toLowerCase()
+        .includes('content-disposition'),
+    );
+
+    // Wildcard '*' must be rejected when credentials: true is active, and prod has no localhost fallback
+    assert.throws(() => parseAllowedOrigins('*', 'development'), /wildcard/i);
+    assert.deepEqual(parseAllowedOrigins(undefined, 'production'), []);
+    assert.deepEqual(parseAllowedOrigins('https://app.nexora.vn/', 'production'), [
+      'https://app.nexora.vn',
+    ]);
   });
 
-  it('enforces panic-revoke rate limiter via Redis INCR/EXPIRE and falls back to in-memory TTL map', async () => {
-    // 1. Redis-backed path (mocked Redis client verifying INCR/EXPIRE semantics)
-    const counts = new Map<string, number>();
-    const expiries = new Map<string, number>();
-    const fakeRedis = {
-      isReady: true,
-      async incr(key: string) {
-        const next = (counts.get(key) ?? 0) + 1;
-        counts.set(key, next);
-        return next;
-      },
-      async expire(key: string, seconds: number) {
-        expiries.set(key, seconds);
-        return true;
-      },
-    };
-    const adminA = `admin-redis-${randomUUID()}`;
-    for (let i = 0; i < 5; i++) {
-      await enforcePanicRevokeRateLimit(adminA, fakeRedis);
+  it('enforces panic-revoke rate limiter atomically via live Redis Lua script and falls back to in-memory TTL map', async () => {
+    // 1. Live Redis atomic Lua script test (verifies INCR + EXPIRE TTL > 0 and 429 on 6th call)
+    const wasOpen = redis.isOpen;
+    if (!wasOpen) await redis.connect();
+    const adminA = `admin-live-redis-${randomUUID()}`;
+    const redisKey = `nexora:ratelimit:panic-revoke:${adminA}`;
+    try {
+      for (let i = 0; i < 5; i++) {
+        await enforcePanicRevokeRateLimit(adminA, redis);
+      }
+      const ttl = await redis.ttl(redisKey);
+      assert.ok(ttl > 0 && ttl <= 60, `Expected positive Redis TTL <= 60s, got ${ttl}`);
+      await assert.rejects(
+        () => enforcePanicRevokeRateLimit(adminA, redis),
+        (err: unknown) => (err as { status?: number; code?: string }).status === 429,
+      );
+    } finally {
+      await redis.del(redisKey);
+      if (!wasOpen && redis.isOpen) await redis.quit();
     }
-    assert.equal(expiries.get(`nexora:ratelimit:panic-revoke:${adminA}`), 60);
-    await assert.rejects(
-      () => enforcePanicRevokeRateLimit(adminA, fakeRedis),
-      (err: unknown) => (err as { status?: number; code?: string }).status === 429,
-    );
 
     // 2. Fallback to in-memory TTL map when Redis is unavailable
     resetPanicRevokeRateLimitMemory();
     const unavailableRedis = {
       isReady: false,
-      async incr() {
-        throw new Error('Redis down');
-      },
-      async expire() {
+      async eval() {
         throw new Error('Redis down');
       },
     };
@@ -191,9 +212,6 @@ describe('Issue #18 Hardening, Audit Logs, DLP Attribution, Pricing & SSE Commit
       (err: unknown) => (err as { status?: number; code?: string }).status === 429,
     );
     resetPanicRevokeRateLimitMemory();
-
-    // Also verify live Redis client is reachable if connected
-    void redis;
   });
 
   it('writes SystemAuditLog records for all 4 critical System Admin actions', async () => {
@@ -301,10 +319,18 @@ describe('Issue #18 Hardening, Audit Logs, DLP Attribution, Pricing & SSE Commit
     assert.equal(estimateLlmCostUsd('openai', 'gpt-4.1-mini', 1_000_000, 1_000_000), 2);
     assert.equal(estimateLlmCostUsd('openai', 'gpt-4.1-nano', 1_000_000, 1_000_000), 0.5);
     assert.equal(estimateLlmCostUsd('openai', 'o1', 1_000_000, 1_000_000), 75);
+    assert.equal(estimateLlmCostUsd('openai', 'o1-mini', 1_000_000, 1_000_000), 5.5);
+    assert.equal(estimateLlmCostUsd('openai', 'o1-pro', 1_000_000, 1_000_000), 750);
     assert.equal(estimateLlmCostUsd('openai', 'o3', 1_000_000, 1_000_000), 10);
+    assert.equal(estimateLlmCostUsd('openai', 'o3-pro', 1_000_000, 1_000_000), 100);
     assert.equal(estimateLlmCostUsd('openai', 'o4-mini', 1_000_000, 1_000_000), 5.5);
     assert.equal(estimateLlmCostUsd('openai', 'gpt-4o', 1_000_000, 1_000_000), 12.5);
     assert.equal(estimateLlmCostUsd('openai', 'gpt-4o-mini', 1_000_000, 1_000_000), 0.75);
+    // Gemini thoughts_tokens are billed as output tokens
+    assert.equal(
+      estimateLlmCostUsd('gemini', 'gemini-2.5-flash', 1_000_000, 500_000, 500_000),
+      0.75,
+    );
     // Unknown OpenAI model must return 0 (not fabricate gpt-4o pricing)
     assert.equal(estimateLlmCostUsd('openai', 'gpt-99-unknown-preview', 1_000_000, 1_000_000), 0);
     assert.equal(estimateLlmCostUsd('anthropic', 'claude-3-7', 1_000_000, 1_000_000), 0);
@@ -365,14 +391,17 @@ describe('Issue #18 Hardening, Audit Logs, DLP Attribution, Pricing & SSE Commit
       }
 
       const failEvents = failRes.getEvents();
-      assert.ok(
-        failEvents.some((e) => e.event === 'error'),
-        'Expected SSE error event on DB transaction failure',
+      const errEvent = failEvents.find((e) => e.event === 'error');
+      assert.ok(errEvent, 'Expected SSE error event on DB transaction failure');
+      assert.equal(
+        String((errEvent.data as { detail?: string }).detail ?? '').includes('Simulated DB commit'),
+        false,
+        'SSE error detail must not leak raw internal DB error message',
       );
       assert.equal(
-        failEvents.some((e) => e.event === 'done'),
+        failEvents.some((e) => e.event === 'done' || e.event === 'delta'),
         false,
-        'Must NOT emit SSE done when DB transaction fails',
+        'Must NOT emit SSE delta or done when DB transaction fails',
       );
 
       // 2. Normal commit with real usage -> emits `done` after commit & persists isEstimated=false
