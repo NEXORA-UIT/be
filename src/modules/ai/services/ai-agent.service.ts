@@ -1,4 +1,4 @@
-﻿import { AiActionType, AiMessageRole, AiProposalStatus, BoardRole, Prisma } from '@prisma/client';
+import { AiActionType, AiMessageRole, AiProposalStatus, BoardRole, Prisma } from '@prisma/client';
 import type { Response } from 'express';
 import { prisma } from '../../../infrastructure/database/prisma.js';
 import { requireBoardAccess } from '../../../shared/authorization/access.service.js';
@@ -6,6 +6,7 @@ import { accessErrors } from '../../../shared/authorization/access.errors.js';
 import { AppError } from '../../../shared/errors/app.error.js';
 import {
   PEM_HEADER_PATTERN,
+  PEM_LABEL_SEPARATOR,
   SECRET_TOKEN_HINT_RE,
   SECRET_URI_HINT_RE,
   redactSecrets,
@@ -162,9 +163,9 @@ function redactJsonValue(value: unknown): unknown {
   if (typeof value === 'string') return redactSecrets(value);
   if (Array.isArray(value)) return value.map((item) => redactJsonValue(item));
   if (value && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
+    const out: Record<string, unknown> = Object.create(null);
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = redactJsonValue(v);
+      out[redactSecrets(k)] = redactJsonValue(v);
     }
     return out;
   }
@@ -173,8 +174,8 @@ function redactJsonValue(value: unknown): unknown {
 
 export const STREAM_DLP_WINDOW_CHARS = 192;
 const MAX_NON_PEM_HOLDBACK_CHARS = 4096;
-const PEM_BEGIN_RE = new RegExp(`-----BEGIN ${PEM_HEADER_PATTERN}PRIVATE KEY(?: BLOCK)?-----`, 'i');
-const PEM_END_RE = new RegExp(`-----END ${PEM_HEADER_PATTERN}PRIVATE KEY(?: BLOCK)?-----`, 'i');
+const PEM_BEGIN_RE = new RegExp(`-----BEGIN${PEM_LABEL_SEPARATOR}${PEM_HEADER_PATTERN}PRIVATE KEY(?: BLOCK)?-----`, 'i');
+const PEM_END_RE = new RegExp(`-----END${PEM_LABEL_SEPARATOR}${PEM_HEADER_PATTERN}PRIVATE KEY(?: BLOCK)?-----`, 'i');
 // Max chars a `-----BEGIN <header>` may span before we stop treating it as a pending PEM header.
 const MAX_PEM_HEADER_SPAN = 300;
 
@@ -279,12 +280,13 @@ export function createDlpStreamRedactor(minHoldbackChars: number = STREAM_DLP_WI
       input = '';
 
       // Check for PEM start (case-insensitive) anywhere in rawBuffer
-      const pemStartIdx = rawBuffer.search(PEM_BEGIN_RE);
-      if (pemStartIdx !== -1) {
+      const pemBegin = PEM_BEGIN_RE.exec(rawBuffer);
+      if (pemBegin) {
+        const pemStartIdx = pemBegin.index;
         if (pemStartIdx > 0) {
           out += redactSecrets(rawBuffer.slice(0, pemStartIdx));
         }
-        const pemRest = rawBuffer.slice(pemStartIdx);
+        const pemRest = rawBuffer.slice(pemStartIdx + pemBegin[0].length);
         rawBuffer = '';
         inPemBlock = true;
         pemTail = '';
@@ -616,7 +618,9 @@ export async function streamAgentChat(
     if (donePayload && !hadError && !abortController.signal.aborted) {
       writeSse(response, 'status', { message: 'Verifying response safety...' });
       const rawAnswerText =
-        typeof donePayload.answer === 'string' ? donePayload.answer : accumulatedDelta;
+        typeof donePayload.answer === 'string' && donePayload.answer.trim()
+          ? donePayload.answer
+          : accumulatedDelta;
       const firewallContext = {
         userId,
         workspaceId: access.workspaceId,
@@ -705,10 +709,6 @@ export async function streamAgentChat(
         : Array.isArray(donePayload.executionSteps)
           ? await scanJsonField(donePayload.executionSteps)
           : undefined;
-      const messageStatus =
-        typeof donePayload.status === 'string' && donePayload.status.trim()
-          ? donePayload.status.trim()
-          : undefined;
       const rawUpstreamProposals = Array.isArray(donePayload.proposed_actions)
         ? donePayload.proposed_actions
         : Array.isArray(donePayload.proposals)
@@ -742,6 +742,11 @@ export async function streamAgentChat(
       if (abortController.signal.aborted) {
         return;
       }
+
+      const messageStatus =
+        typeof scannedExtraFields.status === 'string' && scannedExtraFields.status.trim()
+          ? scannedExtraFields.status.trim()
+          : undefined;
 
       const safeDonePayload: Record<string, unknown> = {
         ...scannedExtraFields,
@@ -800,12 +805,12 @@ export async function streamAgentChat(
           ? Math.round(usage.total_tokens)
           : promptTokens + completionTokens + thoughtsTokens;
       const provider =
-        typeof donePayload.provider === 'string' && donePayload.provider.trim()
-          ? donePayload.provider.trim().toLowerCase()
+        typeof scannedExtraFields.provider === 'string' && scannedExtraFields.provider.trim()
+          ? scannedExtraFields.provider.trim().toLowerCase()
           : (byokConfig?.provider ?? 'unknown');
       const model =
-        typeof donePayload.model === 'string' && donePayload.model.trim()
-          ? donePayload.model.trim()
+        typeof scannedExtraFields.model === 'string' && scannedExtraFields.model.trim()
+          ? scannedExtraFields.model.trim()
           : (byokConfig?.modelName ?? 'unknown');
       const estimatedCostUsd = estimateLlmCostUsd(
         provider,
@@ -852,7 +857,7 @@ export async function streamAgentChat(
             data: {
               conversationId: targetConversationId,
               role: AiMessageRole.USER,
-              content: input.question,
+              content: redactSecrets(input.question),
             },
           });
           const assistantMsg = await tx.aiMessage.create({

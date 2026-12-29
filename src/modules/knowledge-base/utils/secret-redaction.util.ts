@@ -4,7 +4,8 @@ const TOKEN_BOUNDARY = String.raw`(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))`;
 
 // Header of a PEM private key: letters, digits, space, `_`, `-` and CR/LF (raw or JSON-escaped),
 // up to 256 chars (RSA-OAEP, ENCRYPTED, PGP ... PRIVATE KEY BLOCK, long vendor headers).
-export const PEM_HEADER_PATTERN = String.raw`[A-Za-z0-9 _\r\n\\-]{0,256}?`;
+export const PEM_HEADER_PATTERN = String.raw`(?:[A-Za-z0-9 _\r\n]|-(?!-)|\\[rn]){0,256}?`;
+export const PEM_LABEL_SEPARATOR = String.raw`(?:[ \t\r\n]|\\[rn])+`;
 
 // Database / cache / broker URI schemes (case-insensitive, also JSON-escaped `:\/\/`).
 const URI_SCHEMES = String.raw`(?:postgres(?:ql)?|mysql|mariadb|mssql|sqlserver|redis(?:s)?|mongodb(?:\+srv)?|amqps?)`;
@@ -22,11 +23,11 @@ export const SECRET_TOKEN_HINT_RE =
 const SECRET_PATTERNS: RegExp[] = [
   // Complete PEM private key block
   new RegExp(
-    String.raw`-----BEGIN ${PEM_HEADER_PATTERN}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END ${PEM_HEADER_PATTERN}PRIVATE KEY(?: BLOCK)?-----`,
+    String.raw`-----BEGIN${PEM_LABEL_SEPARATOR}${PEM_HEADER_PATTERN}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END${PEM_LABEL_SEPARATOR}${PEM_HEADER_PATTERN}PRIVATE KEY(?: BLOCK)?-----`,
     'gi',
   ),
   // Truncated / unclosed PEM private key block reaching EOF
-  new RegExp(String.raw`-----BEGIN ${PEM_HEADER_PATTERN}PRIVATE KEY(?: BLOCK)?-----[\s\S]*$`, 'gi'),
+  new RegExp(String.raw`-----BEGIN${PEM_LABEL_SEPARATOR}${PEM_HEADER_PATTERN}PRIVATE KEY(?: BLOCK)?-----[\s\S]*$`, 'gi'),
   // JWT tokens (including trailing base64 '=' padding)
   new RegExp(
     String.raw`${TOKEN_BOUNDARY}eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+=*`,

@@ -593,7 +593,7 @@ export const SRS_PROMPT_MAX_CHARS = 12_000;
 
 /** Neutralises any attempt to close/reopen the untrusted-document delimiter from inside the SRS. */
 export function escapeSrsDocument(text: string): string {
-  return text.replace(/<(\/?)\s*untrusted_srs_document\s*>/gi, '&lt;$1untrusted_srs_document&gt;');
+  return text.replace(/<(\/?)\s*untrusted_srs_document(?:\s+[^>]*)?\s*>/gi, '&lt;$1untrusted_srs_document&gt;');
 }
 
 export function buildSrsPlannerPrompts(params: {
@@ -688,6 +688,7 @@ export async function generateSrsSprintPlan(
 
   // 3. Load SRS text from documentId if supplied
   let documentText = '';
+  let documentChunksTruncated = false;
   let sourceDocTitle: string | null = null;
   if (dto.documentId) {
     const doc = await prisma.knowledgeDocument.findFirst({
@@ -697,14 +698,15 @@ export async function generateSrsSprintPlan(
         fileName: true,
         chunks: {
           orderBy: { chunkIndex: 'asc' },
-          take: 25,
+          take: 26,
           select: { content: true },
         },
       },
     });
     if (!doc) throw accessErrors.notFound('Tài liệu SRS');
     sourceDocTitle = doc.fileName;
-    documentText = doc.chunks.map((c: { content: string }) => c.content).join('\n');
+    documentChunksTruncated = doc.chunks.length > 25;
+    documentText = doc.chunks.slice(0, 25).map((c: { content: string }) => c.content).join('\n');
   }
 
   const combinedText = [dto.srsText?.trim(), documentText.trim()].filter(Boolean).join('\n\n');
@@ -714,7 +716,7 @@ export async function generateSrsSprintPlan(
 
   // 4. Prompt Firewall (external sidecar + local baseline guard across user text, RAG document & playbookMarkdown)
   const fetchImpl = options.fetchImpl ?? fetch;
-  const srsTruncated = combinedText.length > SRS_PROMPT_MAX_CHARS;
+  const srsTruncated = documentChunksTruncated || combinedText.length > SRS_PROMPT_MAX_CHARS;
   const firewallContext = {
     userId,
     workspaceId: board.workspaceId,

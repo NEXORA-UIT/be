@@ -1,4 +1,4 @@
-﻿import 'dotenv/config';
+import 'dotenv/config';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { after, afterEach, beforeEach, describe, it } from 'node:test';
@@ -139,6 +139,18 @@ describe('Issue #25 round-3: DLP canary/secret/PEM/URI adversarial checks', () =
       const out = runStream(`before ${priv} after`, chunk);
       assert.ok(!out.includes('MIIB'), `private key leaked chunk=${chunk}`);
       assert.ok(out.startsWith('before ') && out.endsWith(' after'));
+    }
+  });
+
+  it('redacts a private PEM following a public block across stream boundaries', () => {
+    const publicBlock = '-----BEGIN PUBLIC KEY-----\nPUBLIC_DATA\n-----END PUBLIC KEY-----';
+    const privateBlock =
+      '-----BEGIN\r\nRSA PRIVATE KEY-----\nSYNTHETIC_PRIVATE_BODY\n-----END RSA PRIVATE KEY-----';
+    const input = publicBlock + '\n\n' + privateBlock;
+    const expected = publicBlock + '\n\n[REDACTED]';
+    assert.equal(redactSecrets(input), expected);
+    for (const chunk of [1, 7, 19, 64]) {
+      assert.equal(runStream(input, chunk), expected);
     }
   });
 

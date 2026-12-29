@@ -135,9 +135,12 @@ const srsPlanSchema = z.object({
 
 // LLM sprint planning is expensive: cap per authenticated user (default 5 / 10 min).
 // In-process store => per-replica limit; skipped in tests like the global limiter.
+const configuredSrsPlanLimit = Number(process.env.SRS_PLAN_RATE_LIMIT_MAX);
 const srsPlanRateLimiter = rateLimit({
   windowMs: 10 * 60_000,
-  limit: Number.parseInt(process.env.SRS_PLAN_RATE_LIMIT_MAX ?? '', 10) || 5,
+  limit: Number.isSafeInteger(configuredSrsPlanLimit) && configuredSrsPlanLimit > 0
+    ? configuredSrsPlanLimit
+    : 5,
   standardHeaders: 'draft-7',
   legacyHeaders: false,
   skip: () => process.env.NODE_ENV === 'test',
