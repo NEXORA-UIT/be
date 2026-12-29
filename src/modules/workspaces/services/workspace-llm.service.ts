@@ -243,7 +243,7 @@ export async function upsertWorkspaceLlmConfig(
         provider: input.provider,
         fallbackProvider: input.fallbackProvider ?? null,
         modelName: input.modelName?.trim() || null,
-        fallbackModelName: input.fallbackModelName?.trim() || null,
+        fallbackModelName: hasFallbackProvider ? input.fallbackModelName?.trim() || null : null,
         encryptedApiKey: encryptSecret(trimmedKey),
         keyLast4: extractLast4(trimmedKey),
         encryptedFallbackApiKey: trimmedFallbackKey ? encryptSecret(trimmedFallbackKey) : null,

@@ -1,5 +1,6 @@
 import { AiProposalStatus } from '@prisma/client';
 import { Router, type Request, type RequestHandler, type Response } from 'express';
+import { rateLimit } from 'express-rate-limit';
 import { z } from 'zod';
 import { AppError } from '../../../shared/errors/app.error.js';
 import { requireAuth } from '../../auth/middlewares/require-auth.middleware.js';
@@ -132,10 +133,30 @@ const srsPlanSchema = z.object({
   targetListId: uuid.optional(),
 });
 
+// LLM sprint planning is expensive: cap per authenticated user (default 5 / 10 min).
+// In-process store => per-replica limit; skipped in tests like the global limiter.
+const srsPlanRateLimiter = rateLimit({
+  windowMs: 10 * 60_000,
+  limit: Number.parseInt(process.env.SRS_PLAN_RATE_LIMIT_MAX ?? '', 10) || 5,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  skip: () => process.env.NODE_ENV === 'test',
+  keyGenerator: (request) => (request as Request).auth?.userId ?? 'anonymous',
+  validate: { keyGeneratorIpFallback: false },
+  message: {
+    success: false,
+    error: {
+      code: 'RATE_LIMIT_EXCEEDED',
+      message: 'Too many SRS plan requests, please try again later.',
+    },
+  },
+});
+
 aiRouter.post(
   '/boards/:boardId/ai/srs-plan',
   requireAuth,
   requireAiEnabled,
+  srsPlanRateLimiter,
   wrap(async (request, response) => {
     const parsed = srsPlanSchema.safeParse(request.body ?? {});
     if (!parsed.success) {
@@ -171,7 +192,9 @@ aiRouter.get(
         ? rawConversationId
         : undefined;
     const rawLimit =
-      typeof request.query.limit === 'string' ? Number.parseInt(request.query.limit, 10) : undefined;
+      typeof request.query.limit === 'string'
+        ? Number.parseInt(request.query.limit, 10)
+        : undefined;
     const limit =
       rawLimit !== undefined && Number.isFinite(rawLimit)
         ? Math.max(1, Math.min(rawLimit, 100))
@@ -184,7 +207,10 @@ aiRouter.get(
       rawOffset !== undefined && Number.isFinite(rawOffset) ? Math.max(0, rawOffset) : undefined;
     let cursor: string | undefined;
     if (request.query.cursor !== undefined) {
-      if (typeof request.query.cursor !== 'string' || !uuid.safeParse(request.query.cursor).success) {
+      if (
+        typeof request.query.cursor !== 'string' ||
+        !uuid.safeParse(request.query.cursor).success
+      ) {
         throw new AppError(400, 'VALIDATION_ERROR', 'Invalid cursor');
       }
       cursor = request.query.cursor;

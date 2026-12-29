@@ -4,7 +4,12 @@ import { prisma } from '../../../infrastructure/database/prisma.js';
 import { requireBoardAccess } from '../../../shared/authorization/access.service.js';
 import { accessErrors } from '../../../shared/authorization/access.errors.js';
 import { AppError } from '../../../shared/errors/app.error.js';
-import { redactSecrets } from '../../knowledge-base/utils/secret-redaction.util.js';
+import {
+  PEM_HEADER_PATTERN,
+  SECRET_TOKEN_HINT_RE,
+  SECRET_URI_HINT_RE,
+  redactSecrets,
+} from '../../knowledge-base/utils/secret-redaction.util.js';
 import { assertAiEnabled } from '../../system-admin/middlewares/ai-kill-switch.middleware.js';
 import { resolveWorkspaceLlmKeyForRuntime } from '../../workspaces/services/workspace-llm.service.js';
 import { assertPromptSafe, scanOutputWithFirewall } from '../utils/prompt-firewall.util.js';
@@ -168,34 +173,51 @@ function redactJsonValue(value: unknown): unknown {
 
 export const STREAM_DLP_WINDOW_CHARS = 192;
 const MAX_NON_PEM_HOLDBACK_CHARS = 4096;
-const PEM_BEGIN_RE = /-----begin [a-z0-9 -]{0,64}private key(?: block)?-----/i;
-const PEM_END_RE = /-----end [a-z0-9 -]{0,64}private key(?: block)?-----/i;
-const SECRET_TOKEN_HINT_RE =
-  /(?:-----BEGIN|eyJ|sk[-_](?:proj[-_]|live[-_]|test[-_])?|gh[pousr]_|github_pat_|AKIA|AIza|(?:postgres(?:ql)?|mysql|redis(?:s)?|mongodb(?:\+srv)?):(?:\/\/|\\\/\\\/|\\\\\/\\\\\/))/;
+const PEM_BEGIN_RE = new RegExp(`-----BEGIN ${PEM_HEADER_PATTERN}PRIVATE KEY(?: BLOCK)?-----`, 'i');
+const PEM_END_RE = new RegExp(`-----END ${PEM_HEADER_PATTERN}PRIVATE KEY(?: BLOCK)?-----`, 'i');
+// Max chars a `-----BEGIN <header>` may span before we stop treating it as a pending PEM header.
+const MAX_PEM_HEADER_SPAN = 300;
 
-function findCanaryPrefixHoldbackIndex(buffer: string, canaryToken: string): number {
-  if (!canaryToken) return -1;
-  // Also hold back if the full canary already exists in buffer
-  const fullIdx = buffer.indexOf(canaryToken);
-  if (fullIdx !== -1) return fullIdx;
-  const maxOverlap = Math.min(canaryToken.length - 1, buffer.length);
+/**
+ * Returns the largest cut position <= `cut` that does not split any occurrence of the canary
+ * token (full, possibly containing spaces) across the flush boundary. Occurrences fully before
+ * `cut` are redacted normally by `redactSecrets`.
+ */
+function clampCutForCanary(buffer: string, cut: number, canaryToken: string): number {
+  if (!canaryToken || cut <= 0) return cut;
+  let result = cut;
+  let from = Math.max(0, cut - canaryToken.length);
+  for (;;) {
+    const idx = buffer.indexOf(canaryToken, from);
+    if (idx === -1 || idx >= result) break;
+    if (idx + canaryToken.length > result) result = idx;
+    from = idx + 1;
+  }
+  // A partial canary prefix at the very end of the flushed region could continue in the tail.
+  const head = buffer.slice(0, result);
+  const maxOverlap = Math.min(canaryToken.length - 1, result);
   for (let len = maxOverlap; len >= 1; len--) {
-    if (buffer.endsWith(canaryToken.slice(0, len))) {
-      return buffer.length - len;
+    if (head.endsWith(canaryToken.slice(0, len))) {
+      result -= len;
+      break;
     }
   }
-  return -1;
+  return result;
 }
 
 function findPartialPemBeginHoldbackIndex(buffer: string): number {
   const marker = '-----begin';
   const lower = buffer.toLowerCase();
-  // Hold back if `-----begin` appears without a closing `-----` yet
   const beginIdx = lower.lastIndexOf(marker);
   if (beginIdx !== -1) {
-    return beginIdx;
+    const rest = buffer.slice(beginIdx + marker.length);
+    // Header already closed with `-----`: it is only a PRIVATE KEY header if PEM_BEGIN_RE matched
+    // (handled earlier). Public blocks (CERTIFICATE, PUBLIC KEY...) must flow through.
+    if (rest.includes('-----')) return -1;
+    // Unclosed header: hold back only while it can still become `... PRIVATE KEY-----`.
+    return rest.length <= MAX_PEM_HEADER_SPAN ? beginIdx : -1;
   }
-  // Only hold back trailing dashes/prefix matching `-----begin` (never standalone markdown `-----` mid-text)
+  // Only hold back a trailing prefix of `-----begin` (never standalone markdown `-----` mid-text)
   const maxLen = Math.min(marker.length - 1, lower.length);
   for (let len = maxLen; len >= 1; len--) {
     if (lower.endsWith(marker.slice(0, len))) {
@@ -238,8 +260,8 @@ export function createDlpStreamRedactor(minHoldbackChars: number = STREAM_DLP_WI
           input = combined.slice(endMatch.index + endMatch[0].length);
           continue;
         }
-        // Keep only the last 96 chars to detect split -----END ... PRIVATE KEY----- without unbounded RAM
-        pemTail = combined.slice(-96);
+        // Keep only the last ~340 chars to detect split -----END ... PRIVATE KEY----- without unbounded RAM
+        pemTail = combined.slice(-(MAX_PEM_HEADER_SPAN + 40));
         return out;
       }
 
@@ -273,7 +295,6 @@ export function createDlpStreamRedactor(minHoldbackChars: number = STREAM_DLP_WI
       // Check for partial `-----begin` prefix near end of rawBuffer (ignores standalone markdown `-----`)
       const partialBeginIdx = findPartialPemBeginHoldbackIndex(rawBuffer);
       const canaryToken = process.env.NEXORA_CANARY_TOKEN?.trim() ?? '';
-      const canaryHoldbackIdx = findCanaryPrefixHoldbackIndex(rawBuffer, canaryToken);
       const effectiveHoldback = Math.max(minHoldbackChars, canaryToken.length + 16);
 
       if (rawBuffer.length <= effectiveHoldback) {
@@ -293,44 +314,33 @@ export function createDlpStreamRedactor(minHoldbackChars: number = STREAM_DLP_WI
       if (partialBeginIdx !== -1 && cutPos > partialBeginIdx) {
         cutPos = partialBeginIdx;
       }
-      if (canaryHoldbackIdx !== -1 && cutPos > canaryHoldbackIdx) {
-        cutPos = canaryHoldbackIdx;
-      }
-
-      // Guard against splitting a canary token that contains spaces across the cut boundary
-      if (canaryToken && cutPos > 0) {
-        const prefixCheck = rawBuffer.slice(0, cutPos);
-        const splitCanaryIdx = findCanaryPrefixHoldbackIndex(prefixCheck, canaryToken);
-        if (splitCanaryIdx !== -1) {
-          cutPos = splitCanaryIdx;
-        }
-      }
+      // Never split a (possibly space-containing) canary across the flush boundary
+      cutPos = clampCutForCanary(rawBuffer, cutPos, canaryToken);
 
       if (cutPos > 0) {
         const prefix = rawBuffer.slice(0, cutPos);
         rawBuffer = rawBuffer.slice(cutPos);
         out += redactSecrets(prefix);
       } else if (rawBuffer.length > MAX_NON_PEM_HOLDBACK_CHARS) {
-        // Huge single non-whitespace token exceeding cap
-        const hasCanary = canaryToken.length > 0 && rawBuffer.includes(canaryToken);
-        if (hasCanary) {
-          const safeLen = Math.max(0, rawBuffer.length - effectiveHoldback);
-          const flushed = rawBuffer.slice(0, safeLen);
-          rawBuffer = rawBuffer.slice(safeLen);
-          out += redactSecrets(flushed);
-        } else if (SECRET_TOKEN_HINT_RE.test(rawBuffer)) {
+        // Huge single non-whitespace token exceeding the cap.
+        // Secret-token / URI hints are ALWAYS checked first (even when a canary is also present),
+        // so a secret tail can never ride along with a canary.
+        if (SECRET_TOKEN_HINT_RE.test(rawBuffer) || SECRET_URI_HINT_RE.test(rawBuffer)) {
           out += '[REDACTED]';
           rawBuffer = '';
           inSecretToken = true;
         } else {
-          let safeCut = rawBuffer.length - effectiveHoldback;
-          if (canaryToken) {
-            const cIdx = findCanaryPrefixHoldbackIndex(rawBuffer.slice(0, safeCut), canaryToken);
-            if (cIdx !== -1) safeCut = cIdx;
-          }
+          // Not secret-looking: flush all but the holdback, never splitting a canary
+          // (full or partial occurrence) across the boundary.
+          let safeCut = clampCutForCanary(
+            rawBuffer,
+            rawBuffer.length - effectiveHoldback,
+            canaryToken,
+          );
+          if (partialBeginIdx !== -1 && safeCut > partialBeginIdx) safeCut = partialBeginIdx;
           if (safeCut > 0) {
             const safePrefix = rawBuffer.slice(0, safeCut);
-            rawBuffer = rawBuffer.slice(safePrefix.length);
+            rawBuffer = rawBuffer.slice(safeCut);
             out += redactSecrets(safePrefix);
           }
         }
@@ -340,7 +350,7 @@ export function createDlpStreamRedactor(minHoldbackChars: number = STREAM_DLP_WI
     return out;
   };
 
-  const finalize = (): string => {
+  const finalize = (scannedTail?: string): string => {
     let out = '';
     if (inPemBlock) {
       out += '[REDACTED]';
@@ -348,15 +358,30 @@ export function createDlpStreamRedactor(minHoldbackChars: number = STREAM_DLP_WI
       pemTail = '';
     }
     if (rawBuffer.length > 0) {
-      out += redactSecrets(rawBuffer);
+      out += redactSecrets(scannedTail ?? rawBuffer);
       rawBuffer = '';
     }
     inSecretToken = false;
     return out;
   };
 
-  return { push, finalize };
+  // Raw (not yet emitted) holdback bytes; '' while inside a PEM block / swallowed secret token
+  const peekPending = (): string => (inPemBlock || inSecretToken ? '' : rawBuffer);
+
+  return { push, finalize, peekPending };
 }
+
+class CanaryLeakError extends Error {
+  constructor() {
+    super('CANARY_LEAK_DETECTED');
+    this.name = 'CanaryLeakError';
+  }
+}
+
+const CANARY_BLOCK_EVENT = {
+  code: 'CANARY_LEAK_DETECTED',
+  detail: 'Response was blocked by Nexora Prompt Security Firewall.',
+};
 
 function writeSse(response: Response, event: string, data: unknown) {
   if (response.writableEnded) return;
@@ -604,8 +629,7 @@ export async function streamAgentChat(
           userId,
         });
         writeSse(response, 'error', {
-          code: 'CANARY_LEAK_DETECTED',
-          detail: 'Response was blocked by Nexora Prompt Security Firewall.',
+          ...CANARY_BLOCK_EVENT,
         });
         return;
       }
@@ -618,6 +642,25 @@ export async function streamAgentChat(
       }
       const answerText = redactSecrets(firewallScan.redactedText);
 
+      // Fail-open streaming: the last held-back raw bytes were never scanned by the firewall.
+      // Scan them now so the flushed tail uses firewall.redactedText (and aborts on canary leak).
+      let scannedTail: string | undefined;
+      if (!failClosedFirewall && streamedDeltaChars > 0) {
+        const pendingRaw = dlpStreamer.peekPending();
+        if (pendingRaw) {
+          const tailScan = await scanOutputWithFirewall(pendingRaw, fetchImpl, firewallContext);
+          if (tailScan.canaryLeaked) {
+            console.warn('[security] prompt-firewall tail CANARY_LEAK detected — aborting stream', {
+              boardId,
+              userId,
+            });
+            writeSse(response, 'error', CANARY_BLOCK_EVENT);
+            return;
+          }
+          scannedTail = tailScan.redactedText;
+        }
+      }
+
       const scanJsonField = async <T>(field: T): Promise<T> => {
         if (field === undefined || field === null) return field;
         const serialized = JSON.stringify(field);
@@ -627,7 +670,7 @@ export async function streamAgentChat(
             boardId,
             userId,
           });
-          throw new Error('CANARY_LEAK_DETECTED');
+          throw new CanaryLeakError();
         }
         if (scan.alertTriggered) {
           console.warn('[security] prompt-firewall structured output alert', {
@@ -675,13 +718,47 @@ export async function streamAgentChat(
         ? await scanJsonField(rawUpstreamProposals)
         : undefined;
 
+      // Every remaining upstream field in `done` is scanned + redacted too (never spread raw).
+      const KNOWN_DONE_KEYS = new Set([
+        'answer',
+        'citations',
+        'tool_calls',
+        'referenced_cards',
+        'referencedCards',
+        'execution_steps',
+        'executionSteps',
+        'proposed_actions',
+        'proposals',
+        'usage',
+      ]);
+      const extraDoneFields = Object.fromEntries(
+        Object.entries(donePayload).filter(([key]) => !KNOWN_DONE_KEYS.has(key)),
+      );
+      const scannedExtraFields =
+        Object.keys(extraDoneFields).length > 0
+          ? ((await scanJsonField(extraDoneFields)) ?? {})
+          : {};
+
       if (abortController.signal.aborted) {
         return;
       }
 
       const safeDonePayload: Record<string, unknown> = {
-        ...donePayload,
+        ...scannedExtraFields,
         answer: answerText,
+        ...(scannedReferencedCards !== undefined
+          ? {
+              [Array.isArray(donePayload.referenced_cards)
+                ? 'referenced_cards'
+                : 'referencedCards']: scannedReferencedCards,
+            }
+          : {}),
+        ...(scannedExecutionSteps !== undefined
+          ? {
+              [Array.isArray(donePayload.execution_steps) ? 'execution_steps' : 'executionSteps']:
+                scannedExecutionSteps,
+            }
+          : {}),
         ...(scannedCitations !== undefined ? { citations: scannedCitations } : {}),
         ...(scannedToolCalls !== undefined ? { tool_calls: scannedToolCalls } : {}),
         ...(Array.isArray(donePayload.proposed_actions)
@@ -870,7 +947,7 @@ export async function streamAgentChat(
       if (streamedDeltaChars === 0 && answerText) {
         writeSse(response, 'delta', { text: answerText });
       } else if (!failClosedFirewall) {
-        const remainingSafe = dlpStreamer.finalize();
+        const remainingSafe = dlpStreamer.finalize(scannedTail);
         if (remainingSafe) {
           writeSse(response, 'delta', { text: remainingSafe });
         }
@@ -893,7 +970,9 @@ export async function streamAgentChat(
       userId,
       error: redactSecrets(error instanceof Error ? error.message : String(error)),
     });
-    if (!abortController.signal.aborted) {
+    if (error instanceof CanaryLeakError) {
+      if (!abortController.signal.aborted) writeSse(response, 'error', CANARY_BLOCK_EVENT);
+    } else if (!abortController.signal.aborted) {
       writeSse(response, 'error', {
         code: 'AI_STREAM_INTERRUPTED',
         detail: 'AI response stream was interrupted. Please try again.',
