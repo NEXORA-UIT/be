@@ -9,7 +9,11 @@ import { requireWorkspaceAccess } from '../../shared/authorization/access.servic
 import { authenticate } from '../../modules/auth/services/token.service.js';
 import { parseCardId, moveCardSchema } from '../../modules/cards/dto/card.schema.js';
 import { moveCard } from '../../modules/cards/services/card.service.js';
-import { registerRealtimeGateway, type BoardChangeEvent } from './events.js';
+import {
+  registerRealtimeGateway,
+  type AiProposalUpdatedPayload,
+  type BoardChangeEvent,
+} from './events.js';
 
 const SOCKET_PATH = '/realtime/socket.io';
 const MAX_COMMANDS_PER_SECOND = 30;
@@ -38,6 +42,7 @@ type ServerEvents = {
     schemaVersion: 1;
   }) => void;
   'notifications:changed': (event: { change: 'notifications' }) => void;
+  'ai:proposal:updated': (event: AiProposalUpdatedPayload) => void;
   'session:expired': () => void;
 };
 
@@ -140,7 +145,12 @@ async function sendWorkspaceChange(
 
 export async function attachSocketServer(httpServer: HttpServer) {
   const allowedOrigins = new Set(
-    (process.env.SOCKET_ALLOWED_ORIGINS ?? 'http://localhost:5173')
+    (
+      process.env.SOCKET_ALLOWED_ORIGINS ??
+      process.env.CORS_ORIGINS ??
+      process.env.FRONTEND_URL ??
+      'http://localhost:5173,http://127.0.0.1:5173'
+    )
       .split(',')
       .map((origin) => origin.trim())
       .filter(Boolean),
@@ -334,6 +344,8 @@ export async function attachSocketServer(httpServer: HttpServer) {
     emitWorkspaceChange: (workspaceId, change) => sendWorkspaceChange(io, workspaceId, change),
     emitUserChange: (userId, change) =>
       io.to(USER_ROOM(userId)).emit('notifications:changed', { change }),
+    emitAiProposalUpdated: (userId, data) =>
+      io.to(USER_ROOM(userId)).emit('ai:proposal:updated', data),
     disconnectSession: async (refreshTokenId) => {
       await io.in(SESSION_ROOM(refreshTokenId)).disconnectSockets(true);
     },

@@ -1,29 +1,27 @@
-import { app } from './app.js';
 import { createServer } from 'node:http';
+import { app } from './app.js';
 import { appConfig } from './config/app.config.js';
 import { redis } from './infrastructure/redis/client.js';
 import { prisma } from './infrastructure/database/prisma.js';
 import { startWorkers } from './jobs/workers.js';
 import { closeQueues } from './infrastructure/queue/queue.client.js';
 import { attachSocketServer } from './infrastructure/realtime/socket.server.js';
-import {
-  closeRealtimeWebSocket,
-  initRealtimeWebSocket,
-} from './infrastructure/websocket/websocket.server.js';
+import { validateEncryptionKeyring } from './shared/utils/crypto.util.js';
 
 try {
+  if (process.env.NODE_ENV === 'production') {
+    validateEncryptionKeyring();
+  }
   await prisma.$connect();
   await redis.connect();
   const workers = appConfig.backgroundWorkersEnabled ? await startWorkers() : undefined;
   const httpServer = createServer(app);
   const realtime = await attachSocketServer(httpServer);
-  initRealtimeWebSocket(httpServer);
 
   httpServer.listen(appConfig.port, () => {
     console.log(`Nexora API listening on port ${appConfig.port}`);
     if (workers) console.log('BullMQ workers started');
-    console.log('Socket.IO realtime started');
-    console.log('Native WebSocket realtime started on /realtime');
+    console.log('Socket.IO realtime started on /realtime/socket.io');
   });
 
   let shuttingDown = false;
@@ -38,12 +36,11 @@ try {
     forceTimer.unref();
 
     try {
-      // 1. Stop accepting new HTTP connections and close realtime servers (bounded to 3s)
       const httpClosed = new Promise<void>((resolve) => {
         httpServer.close(() => resolve());
       });
       await Promise.race([
-        Promise.allSettled([closeRealtimeWebSocket(), realtime.close()]),
+        Promise.allSettled([realtime.close()]),
         new Promise<void>((resolve) => {
           const t = setTimeout(resolve, 3_000);
           t.unref();
@@ -59,7 +56,6 @@ try {
       ]);
       httpServer.closeAllConnections?.();
 
-      // 2. Drain BullMQ workers BEFORE closing Redis/Prisma (workers.close() already closes queues)
       let hadError = false;
       try {
         if (workers) {
@@ -72,7 +68,6 @@ try {
         console.error('Error closing workers/queues during shutdown:', workerErr);
       }
 
-      // 3. Disconnect Redis and Prisma only after workers have drained
       const results = await Promise.allSettled([
         redis.isOpen ? redis.quit() : Promise.resolve(),
         prisma.$disconnect(),

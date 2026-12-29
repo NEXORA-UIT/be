@@ -29,9 +29,32 @@ export async function registerController(request: Request, response: Response) {
   });
 }
 
+export const REFRESH_TOKEN_COOKIE_NAME = 'nexora_refresh_token';
+const REFRESH_COOKIE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+
+export function setRefreshTokenCookie(response: Response, refreshToken: string): void {
+  response.cookie(REFRESH_TOKEN_COOKIE_NAME, refreshToken, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: 'lax',
+    path: '/api/v1/auth',
+    maxAge: REFRESH_COOKIE_MAX_AGE_MS,
+  });
+}
+
+export function clearRefreshTokenCookie(response: Response): void {
+  response.clearCookie(REFRESH_TOKEN_COOKIE_NAME, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: 'lax',
+    path: '/api/v1/auth',
+  });
+}
+
 export async function verifyRegistrationController(request: Request, response: Response) {
   const { token } = request.body as VerifyRegistrationDto;
   const tokens = await verifyRegistration(token);
+  setRefreshTokenCookie(response, tokens.refreshToken);
   response.status(201).json({ success: true, data: tokens });
 }
 
@@ -39,22 +62,34 @@ export async function loginController(request: Request, response: Response) {
   const ip = request.ip ?? 'unknown';
   const input = request.body as LoginDto;
   const tokens = await login(input, ip);
+  setRefreshTokenCookie(response, tokens.refreshToken);
   response.status(200).json({ success: true, data: tokens });
 }
 
 export async function refreshController(request: Request, response: Response) {
-  const { refreshToken } = request.body as RefreshDto;
+  const cookieToken =
+    typeof request.cookies?.[REFRESH_TOKEN_COOKIE_NAME] === 'string'
+      ? request.cookies[REFRESH_TOKEN_COOKIE_NAME]
+      : undefined;
+  const bodyToken = (request.body as RefreshDto | undefined)?.refreshToken;
+  const refreshToken = cookieToken || bodyToken;
+  if (!refreshToken) {
+    throw new AppError(401, 'INVALID_REFRESH_TOKEN', 'Refresh token is required');
+  }
   const tokens = await refresh(refreshToken);
+  setRefreshTokenCookie(response, tokens.refreshToken);
   response.status(200).json({ success: true, data: tokens });
 }
 
 export async function logoutController(request: Request, response: Response) {
   await logout(request.auth.refreshTokenId);
+  clearRefreshTokenCookie(response);
   response.status(200).json({ success: true, data: {} });
 }
 
 export async function logoutAllController(request: Request, response: Response) {
   await logoutAll(request.auth.userId);
+  clearRefreshTokenCookie(response);
   response.status(200).json({ success: true, data: {} });
 }
 
