@@ -66,13 +66,32 @@ describe('Knowledge Base module (be#10)', () => {
         const genMatch = lastUploadBodyText.match(
           /name="processing_generation"\r\n\r\n([0-9a-f-]{36})/i,
         );
-        res.status(201).json({
-          document_id: docIdMatch?.[1] ?? randomUUID(),
-          status: 'READY',
-          chunk_count: 5,
-          total_tokens: 420,
-          processing_generation: genMatch?.[1] ?? null,
-        });
+        const stubDocId = docIdMatch?.[1] ?? randomUUID();
+        prisma.knowledgeDocument
+          .update({
+            where: { id: stubDocId },
+            data: {
+              metadata: {
+                model_id: 'gemini-embedding-001',
+                dimension: 1024,
+                chunking_version: '2.0.0',
+              },
+            },
+          })
+          .then(
+            () => {
+              res.status(201).json({
+                document_id: stubDocId,
+                status: 'READY',
+                chunk_count: 5,
+                total_tokens: 420,
+                processing_generation: genMatch?.[1] ?? null,
+              });
+            },
+            () => {
+              res.status(500).json({ detail: 'stub metadata write failed' });
+            },
+          );
       });
     });
 
@@ -213,6 +232,15 @@ describe('Knowledge Base module (be#10)', () => {
     assert.ok(lastUploadBodyText.includes('name="storage_key"'));
 
     const docId = uploadJson.data.id;
+    const uploadedRow = await prisma.knowledgeDocument.findUnique({
+      where: { id: docId },
+      select: { metadata: true },
+    });
+    assert.deepEqual(uploadedRow?.metadata, {
+      model_id: 'gemini-embedding-001',
+      dimension: 1024,
+      chunking_version: '2.0.0',
+    });
 
     // 2. List documents as Member -> 200 with numeric fileSize
     const listRes = await fetch(`${baseUrl}/boards/${board.id}/documents`, {
@@ -269,6 +297,15 @@ describe('Knowledge Base module (be#10)', () => {
     assert.equal(retryJson.data.status, DocumentStatus.READY);
     assert.notEqual(retryJson.data.processingGeneration, firstGen);
     assert.ok(lastUploadBodyText.includes('name="reclaim"'));
+    const retriedRow = await prisma.knowledgeDocument.findUnique({
+      where: { id: failJson.data.id },
+      select: { metadata: true },
+    });
+    assert.deepEqual(retriedRow?.metadata, {
+      model_id: 'gemini-embedding-001',
+      dimension: 1024,
+      chunking_version: '2.0.0',
+    });
 
     // 5. RAG SSE query as Member -> X-Accel-Buffering: no + redacted secrets + history saved
     const ragRes = await fetch(`${baseUrl}/boards/${board.id}/rag/query`, {
