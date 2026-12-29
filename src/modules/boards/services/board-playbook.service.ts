@@ -15,6 +15,10 @@ import {
   hashPrompt,
   recordSecurityIncident,
 } from '../../system-admin/services/security-incident.service.js';
+import {
+  resolveWorkspaceLlmKeyForRuntime,
+  type LlmProvider,
+} from '../../workspaces/services/workspace-llm.service.js';
 import { FUNCTIONAL_ROLES, type FunctionalRole } from '../dto/board.schema.js';
 
 export { FUNCTIONAL_ROLES, type FunctionalRole };
@@ -28,7 +32,10 @@ export const PLAYBOOK_TEMPLATES = [
 
 export type PlaybookTemplate = (typeof PLAYBOOK_TEMPLATES)[number];
 
-export const PLAYBOOK_PRESETS: Record<Exclude<PlaybookTemplate, 'CUSTOM'>, { label: string; description: string; markdown: string }> = {
+export const PLAYBOOK_PRESETS: Record<
+  Exclude<PlaybookTemplate, 'CUSTOM'>,
+  { label: string; description: string; markdown: string }
+> = {
   SOFTWARE_SCRUM: {
     label: 'Software Scrum',
     description: 'Standard Agile/Scrum workflow with BA, BE, FE, QA, and DevOps role routing.',
@@ -57,7 +64,8 @@ export const PLAYBOOK_PRESETS: Record<Exclude<PlaybookTemplate, 'CUSTOM'>, { lab
   },
   BACKEND_API: {
     label: 'Backend API',
-    description: 'API-first delivery playbook emphasizing contracts, DB migrations, and security tests.',
+    description:
+      'API-first delivery playbook emphasizing contracts, DB migrations, and security tests.',
     markdown: `# BOARD_PLAYBOOK.md — Backend API
 
 ## Architecture Standards
@@ -79,7 +87,8 @@ export const PLAYBOOK_PRESETS: Record<Exclude<PlaybookTemplate, 'CUSTOM'>, { lab
   },
   PRODUCT_LAUNCH: {
     label: 'Product Launch',
-    description: 'Cross-functional launch checklist spanning design, engineering, QA, and go-to-market.',
+    description:
+      'Cross-functional launch checklist spanning design, engineering, QA, and go-to-market.',
     markdown: `# BOARD_PLAYBOOK.md — Product Launch
 
 ## Launch Phases
@@ -199,13 +208,110 @@ export async function updateBoardMemberProfile(
 }
 
 const ROLE_KEYWORDS: Array<{ role: FunctionalRole; keywords: string[] }> = [
-  { role: 'QA_TESTER', keywords: ['test', 'qa', 'verify', 'regression', 'e2e', 'integration', 'bug', 'assertion', 'kiểm thử'] },
-  { role: 'BE_DEV', keywords: ['api', 'backend', 'db', 'database', 'prisma', 'sql', 'postgres', 'endpoint', 'auth', 'jwt', 'service', 'migration', 'webhook', 'schema', 'server'] },
-  { role: 'FE_DEV', keywords: ['ui', 'page', 'frontend', 'react', 'component', 'button', 'modal', 'form', 'css', 'tailwind', 'screen', 'dashboard', 'dialog', 'tab', 'giao diện'] },
-  { role: 'DEVOPS', keywords: ['deploy', 'ci/cd', 'cicd', 'docker', 'kubernetes', 'k8s', 'infra', 'nginx', 'cloud', 'monitor', 'prometheus', 'pipeline'] },
-  { role: 'DESIGNER', keywords: ['design', 'figma', 'wireframe', 'ux', 'mockup', 'prototype', 'icon', 'typography', 'thiết kế'] },
-  { role: 'BA', keywords: ['spec', 'requirement', 'srs', 'brd', 'user story', 'acceptance', 'document', 'prd', 'analysis', 'đặc tả'] },
-  { role: 'PM', keywords: ['sprint', 'roadmap', 'coordinate', 'launch', 'plan', 'schedule', 'stakeholder'] },
+  {
+    role: 'QA_TESTER',
+    keywords: [
+      'test',
+      'qa',
+      'verify',
+      'regression',
+      'e2e',
+      'integration',
+      'bug',
+      'assertion',
+      'kiểm thử',
+    ],
+  },
+  {
+    role: 'BE_DEV',
+    keywords: [
+      'api',
+      'backend',
+      'db',
+      'database',
+      'prisma',
+      'sql',
+      'postgres',
+      'endpoint',
+      'auth',
+      'jwt',
+      'service',
+      'migration',
+      'webhook',
+      'schema',
+      'server',
+    ],
+  },
+  {
+    role: 'FE_DEV',
+    keywords: [
+      'ui',
+      'page',
+      'frontend',
+      'react',
+      'component',
+      'button',
+      'modal',
+      'form',
+      'css',
+      'tailwind',
+      'screen',
+      'dashboard',
+      'dialog',
+      'tab',
+      'giao diện',
+    ],
+  },
+  {
+    role: 'DEVOPS',
+    keywords: [
+      'deploy',
+      'ci/cd',
+      'cicd',
+      'docker',
+      'kubernetes',
+      'k8s',
+      'infra',
+      'nginx',
+      'cloud',
+      'monitor',
+      'prometheus',
+      'pipeline',
+    ],
+  },
+  {
+    role: 'DESIGNER',
+    keywords: [
+      'design',
+      'figma',
+      'wireframe',
+      'ux',
+      'mockup',
+      'prototype',
+      'icon',
+      'typography',
+      'thiết kế',
+    ],
+  },
+  {
+    role: 'BA',
+    keywords: [
+      'spec',
+      'requirement',
+      'srs',
+      'brd',
+      'user story',
+      'acceptance',
+      'document',
+      'prd',
+      'analysis',
+      'đặc tả',
+    ],
+  },
+  {
+    role: 'PM',
+    keywords: ['sprint', 'roadmap', 'coordinate', 'launch', 'plan', 'schedule', 'stakeholder'],
+  },
 ];
 
 function inferRole(text: string): FunctionalRole | null {
@@ -226,14 +332,27 @@ function inferPriority(text: string): CardPriority {
   return CardPriority.MEDIUM;
 }
 
-function extractTasksFromSrs(rawText: string, goal?: string): Array<{ title: string; description: string; role: FunctionalRole | null; priority: CardPriority }> {
+function extractTasksFromSrs(
+  rawText: string,
+  goal?: string,
+): Array<{
+  title: string;
+  description: string;
+  role: FunctionalRole | null;
+  priority: CardPriority;
+}> {
   const lines = rawText
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter((line) => line.length >= 6 && !line.startsWith('#'));
 
   const cleaned = lines
-    .map((line) => line.replace(/^[-*•]\s*/, '').replace(/^\d+[.)]\s*/, '').trim())
+    .map((line) =>
+      line
+        .replace(/^[-*•]\s*/, '')
+        .replace(/^\d+[.)]\s*/, '')
+        .trim(),
+    )
     .filter((line) => line.length >= 6);
 
   const items = cleaned.length > 0 ? cleaned.slice(0, 12) : [rawText.trim().slice(0, 160)];
@@ -253,6 +372,191 @@ function extractTasksFromSrs(rawText: string, goal?: string): Array<{ title: str
   });
 }
 
+export type SrsPlannerLlmTask = {
+  title: string;
+  description: string;
+  role?: FunctionalRole | null;
+  priority?: CardPriority;
+  suggestedAssigneeId?: string | null;
+};
+
+export type SrsPlannerLlmClient = (params: {
+  systemPrompt: string;
+  userPrompt: string;
+  boardId: string;
+  workspaceId: string;
+}) => Promise<SrsPlannerLlmTask[]>;
+
+const VALID_FUNCTIONAL_ROLES = new Set<string>(FUNCTIONAL_ROLES);
+const VALID_CARD_PRIORITIES = new Set<string>(Object.values(CardPriority));
+
+function normalizeLlmTasks(raw: unknown): SrsPlannerLlmTask[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === 'object' && Array.isArray((raw as { tasks?: unknown }).tasks)
+      ? (raw as { tasks: unknown[] }).tasks
+      : [];
+
+  const normalized: SrsPlannerLlmTask[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const title = typeof rec.title === 'string' ? rec.title.trim() : '';
+    if (!title) continue;
+    const description =
+      typeof rec.description === 'string' && rec.description.trim()
+        ? rec.description.trim()
+        : title;
+    const rawRole = typeof rec.role === 'string' ? rec.role.trim().toUpperCase() : '';
+    const role = VALID_FUNCTIONAL_ROLES.has(rawRole)
+      ? (rawRole as FunctionalRole)
+      : inferRole(`${title} ${description}`);
+    const rawPriority = typeof rec.priority === 'string' ? rec.priority.trim().toUpperCase() : '';
+    const priority = VALID_CARD_PRIORITIES.has(rawPriority)
+      ? (rawPriority as CardPriority)
+      : inferPriority(`${title} ${description}`);
+    const suggestedAssigneeId =
+      typeof rec.suggestedAssigneeId === 'string' && rec.suggestedAssigneeId.trim()
+        ? rec.suggestedAssigneeId.trim()
+        : null;
+    normalized.push({
+      title: title.slice(0, 120),
+      description,
+      role,
+      priority,
+      suggestedAssigneeId,
+    });
+  }
+  return normalized.slice(0, 15);
+}
+
+function extractJsonPayload(text: string): unknown {
+  const trimmed = text.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1]!.trim() : trimmed;
+  return JSON.parse(candidate);
+}
+
+async function callByokProviderForSrsPlan(
+  config: {
+    provider: LlmProvider;
+    modelName: string | null;
+    apiKey: string;
+  },
+  systemPrompt: string,
+  userPrompt: string,
+  fetchImpl: typeof fetch,
+): Promise<SrsPlannerLlmTask[]> {
+  if (config.provider === 'gemini') {
+    const model = config.modelName?.trim() || 'gemini-2.0-flash';
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+    const res = await fetchImpl(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': config.apiKey,
+      },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+        generationConfig: { responseMimeType: 'application/json', temperature: 0.2 },
+      }),
+      signal: AbortSignal.timeout(45_000),
+    });
+    if (!res.ok) {
+      throw new AppError(
+        502,
+        'AI_PLANNER_FAILED',
+        `LLM sprint planner returned HTTP ${res.status}`,
+      );
+    }
+    const body = (await res.json()) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    };
+    const content = body.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+    return normalizeLlmTasks(extractJsonPayload(content));
+  }
+
+  const endpoint =
+    config.provider === 'openai'
+      ? 'https://api.openai.com/v1/chat/completions'
+      : 'https://api.deepseek.com/v1/chat/completions';
+  const model =
+    config.modelName?.trim() || (config.provider === 'openai' ? 'gpt-4o-mini' : 'deepseek-chat');
+  const res = await fetchImpl(endpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${config.apiKey}`,
+    },
+    body: JSON.stringify({
+      model,
+      temperature: 0.2,
+      response_format: { type: 'json_object' },
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+    }),
+    signal: AbortSignal.timeout(45_000),
+  });
+  if (!res.ok) {
+    throw new AppError(502, 'AI_PLANNER_FAILED', `LLM sprint planner returned HTTP ${res.status}`);
+  }
+  const body = (await res.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+  const content = body.choices?.[0]?.message?.content ?? '';
+  return normalizeLlmTasks(extractJsonPayload(content));
+}
+
+export function buildSrsPlannerPrompts(params: {
+  boardName: string;
+  playbookTemplate: string | null;
+  playbookMarkdown: string | null;
+  targetList: { id: string; name: string; statusGroup: string };
+  members: Array<{
+    userId: string;
+    fullName: string | null;
+    email: string;
+    functionalRole: string | null;
+    specialty: string | null;
+    skills: string[];
+    currentActiveCards: number;
+    maxActiveCards: number;
+  }>;
+  goal?: string;
+  srsText: string;
+}): { systemPrompt: string; userPrompt: string } {
+  const systemPrompt = [
+    'You are Nexora Sprint Planner AI. Convert an SRS document into actionable Kanban card proposals.',
+    'You MUST strictly follow the Board Playbook rules, member functional roles, skills, and maxActiveCards capacity limits.',
+    'Never assign a card to a member whose currentActiveCards >= maxActiveCards (set suggestedAssigneeId to null if all matching members are at capacity).',
+    'Respond ONLY with valid JSON matching: { "tasks": [{ "title": string, "description": string, "role": "PM"|"BA"|"BE_DEV"|"FE_DEV"|"QA_TESTER"|"DEVOPS"|"DESIGNER"|null, "priority": "LOW"|"MEDIUM"|"HIGH"|"URGENT", "suggestedAssigneeId": string|null }] }.',
+  ].join('\n');
+
+  const memberLines = params.members.map(
+    (m) =>
+      `- userId=${m.userId} | name=${m.fullName ?? m.email} | role=${m.functionalRole ?? 'UNSET'} | specialty=${m.specialty ?? 'none'} | skills=[${m.skills.join(', ')}] | workload=${m.currentActiveCards}/${m.maxActiveCards}`,
+  );
+
+  const userPrompt = [
+    `## Board: ${params.boardName}`,
+    `## Target List: ${params.targetList.name} (statusGroup=${params.targetList.statusGroup})`,
+    params.playbookTemplate ? `## Playbook Template: ${params.playbookTemplate}` : '',
+    params.playbookMarkdown?.trim()
+      ? `## Board Playbook (MUST FOLLOW):\n${params.playbookMarkdown.trim()}`
+      : '',
+    `## Board Members & Capacity:\n${memberLines.join('\n') || '(no members)'}`,
+    params.goal ? `## Sprint Goal:\n${params.goal}` : '',
+    `## SRS Content:\n${params.srsText.slice(0, 12_000)}`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  return { systemPrompt, userPrompt };
+}
+
 export async function generateSrsSprintPlan(
   userId: string,
   boardId: string,
@@ -262,6 +566,10 @@ export async function generateSrsSprintPlan(
     goal?: string;
     targetListId?: string;
   },
+  options: {
+    llmClient?: SrsPlannerLlmClient;
+    fetchImpl?: typeof fetch;
+  } = {},
 ) {
   // 1. Global AI Kill-Switch (503)
   await assertAiEnabled();
@@ -323,7 +631,12 @@ export async function generateSrsSprintPlan(
   const localMatch = detectLocalPromptInjection(textToScan);
   if (localMatch) {
     const promptHash = hashPrompt(textToScan);
-    if (!(await hasActiveBypass(userId, promptHash, { workspaceId: board.workspaceId, boardId: board.id }))) {
+    if (
+      !(await hasActiveBypass(userId, promptHash, {
+        workspaceId: board.workspaceId,
+        boardId: board.id,
+      }))
+    ) {
       await recordSecurityIncident({
         userId,
         workspaceId: board.workspaceId,
@@ -352,24 +665,209 @@ export async function generateSrsSprintPlan(
     boardId: board.id,
   });
 
-  // 5. Resolve target list
+  // 5. Resolve target list (prefer TODO statusGroup over blind lists[0])
   const targetList =
     (dto.targetListId ? board.lists.find((l) => l.id === dto.targetListId) : undefined) ??
+    board.lists.find((l) => l.statusGroup === 'TODO') ??
     board.lists[0];
   if (!targetList) {
-    throw new AppError(400, 'VALIDATION_ERROR', 'Board chưa có danh sách (List) nào đang hoạt động');
+    throw new AppError(
+      400,
+      'VALIDATION_ERROR',
+      'Board chưa có danh sách (List) nào đang hoạt động',
+    );
   }
 
-  // 6. Generate structured CREATE_CARD proposals matched to functionalRole
-  const tasks = extractTasksFromSrs(combinedText, dto.goal);
+  // 6. Query current active card workload per member on this board (exclude DONE & archived/deleted)
+  const activeAssignments = await prisma.cardAssignment.groupBy({
+    by: ['userId'],
+    where: {
+      card: {
+        boardId: board.id,
+        deletedAt: null,
+        archivedAt: null,
+        list: { statusGroup: { not: 'DONE' } },
+      },
+    },
+    _count: { _all: true },
+  });
+  const activeLoadByUser = new Map<string, number>(
+    activeAssignments.map((row) => [row.userId, row._count._all]),
+  );
 
-  const pickMemberForRole = (role: FunctionalRole | null) => {
-    if (role) {
-      const exact = board.memberships.find((m) => m.functionalRole === role);
-      if (exact) return { member: exact, isFallback: false };
+  // 7. Generate structured CREATE_CARD proposals via LLM (reading board.playbookMarkdown + member skills/workload)
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const byokConfig = options.llmClient
+    ? null
+    : await resolveWorkspaceLlmKeyForRuntime(board.workspaceId);
+
+  const { systemPrompt, userPrompt } = buildSrsPlannerPrompts({
+    boardName: board.name,
+    playbookTemplate: board.playbookTemplate,
+    playbookMarkdown: board.playbookMarkdown,
+    targetList,
+    members: board.memberships.map((m) => ({
+      userId: m.userId,
+      fullName: m.user.fullName,
+      email: m.user.email,
+      functionalRole: m.functionalRole,
+      specialty: m.specialty,
+      skills: m.skills ?? [],
+      currentActiveCards: activeLoadByUser.get(m.userId) ?? 0,
+      maxActiveCards: m.maxActiveCards ?? 5,
+    })),
+    goal: dto.goal,
+    srsText: combinedText,
+  });
+
+  let tasks: Array<{
+    title: string;
+    description: string;
+    role: FunctionalRole | null;
+    priority: CardPriority;
+    suggestedAssigneeId?: string | null;
+  }>;
+
+  if (options.llmClient) {
+    try {
+      const llmTasks = await options.llmClient({
+        systemPrompt,
+        userPrompt,
+        boardId: board.id,
+        workspaceId: board.workspaceId,
+      });
+      const normalized = normalizeLlmTasks(llmTasks);
+      if (normalized.length === 0) {
+        throw new AppError(502, 'AI_PLANNER_FAILED', 'LLM sprint planner returned no valid tasks');
+      }
+      tasks = normalized.map((t) => ({
+        title: t.title,
+        description: t.description,
+        role: t.role ?? null,
+        priority: t.priority ?? CardPriority.MEDIUM,
+        suggestedAssigneeId: t.suggestedAssigneeId ?? null,
+      }));
+    } catch (error) {
+      if (error instanceof AppError) throw error;
+      throw new AppError(
+        502,
+        'AI_PLANNER_FAILED',
+        `LLM sprint planner failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
+      );
     }
-    const fallback = board.memberships[0] ?? null;
-    return { member: fallback, isFallback: Boolean(fallback && role) };
+  } else if (byokConfig) {
+    try {
+      const llmTasks = await callByokProviderForSrsPlan(
+        byokConfig,
+        systemPrompt,
+        userPrompt,
+        fetchImpl,
+      );
+      if (llmTasks.length === 0) {
+        throw new AppError(502, 'AI_PLANNER_FAILED', 'LLM sprint planner returned no valid tasks');
+      }
+      tasks = llmTasks.map((t) => ({
+        title: t.title,
+        description: t.description,
+        role: t.role ?? null,
+        priority: t.priority ?? CardPriority.MEDIUM,
+        suggestedAssigneeId: t.suggestedAssigneeId ?? null,
+      }));
+    } catch (error) {
+      if (error instanceof AppError) throw error;
+      throw new AppError(
+        502,
+        'AI_PLANNER_FAILED',
+        `LLM sprint planner failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
+      );
+    }
+  } else {
+    // Offline fallback when no LLM is configured in the workspace/test environment
+    const playbookHints = board.playbookMarkdown?.trim()
+      ? `\n**Playbook Context:** ${board.playbookTemplate ?? 'Custom Playbook'}`
+      : '';
+    tasks = extractTasksFromSrs(combinedText, dto.goal).map((t) => ({
+      ...t,
+      description: playbookHints ? `${t.description}${playbookHints}` : t.description,
+      suggestedAssigneeId: null,
+    }));
+  }
+
+  const memberById = new Map(board.memberships.map((m) => [m.userId, m]));
+
+  const pickMemberForRole = (
+    role: FunctionalRole | null,
+    taskText: string,
+    llmSuggestedUserId?: string | null,
+  ) => {
+    // Honor LLM-suggested assignee if they belong to the board and are within maxActiveCards capacity
+    if (llmSuggestedUserId && memberById.has(llmSuggestedUserId)) {
+      const suggested = memberById.get(llmSuggestedUserId)!;
+      const currentLoad = activeLoadByUser.get(suggested.userId) ?? 0;
+      const maxLoad = suggested.maxActiveCards ?? 5;
+      if (currentLoad < maxLoad) {
+        activeLoadByUser.set(suggested.userId, currentLoad + 1);
+        return { member: suggested, warning: null as string | null };
+      }
+    }
+
+    const lowerText = taskText.toLowerCase();
+    const scoreMember = (m: (typeof board.memberships)[number]) => {
+      const currentLoad = activeLoadByUser.get(m.userId) ?? 0;
+      const maxLoad = m.maxActiveCards ?? 5;
+      const hasCapacity = currentLoad < maxLoad;
+      let matchScore = 0;
+      if (role && m.functionalRole === role) matchScore += 10;
+      if (m.specialty && lowerText.includes(m.specialty.toLowerCase())) matchScore += 4;
+      for (const skill of m.skills ?? []) {
+        if (skill && lowerText.includes(skill.toLowerCase())) matchScore += 3;
+      }
+      return { member: m, currentLoad, maxLoad, hasCapacity, matchScore };
+    };
+
+    const scored = board.memberships.map(scoreMember);
+    const matchedWithCapacity = scored
+      .filter((s) => s.matchScore > 0 && s.hasCapacity)
+      .sort((a, b) => b.matchScore - a.matchScore || a.currentLoad - b.currentLoad);
+
+    const chosenMatched = matchedWithCapacity[0];
+    if (chosenMatched) {
+      activeLoadByUser.set(chosenMatched.member.userId, chosenMatched.currentLoad + 1);
+      return { member: chosenMatched.member, warning: null as string | null };
+    }
+
+    const matchedOverloaded = scored
+      .filter((s) => s.matchScore > 0 && !s.hasCapacity)
+      .sort((a, b) => b.matchScore - a.matchScore || a.currentLoad - b.currentLoad);
+    const overloaded = matchedOverloaded[0];
+    if (overloaded) {
+      return {
+        member: null,
+        warning: `Matching member ${overloaded.member.user.fullName ?? overloaded.member.user.email} is at capacity (${overloaded.currentLoad}/${overloaded.maxLoad} active cards); left unassigned for PM review.`,
+      };
+    }
+
+    if (role) {
+      return {
+        member: null,
+        warning: `No available board member matched functionalRole "${role}" or required skills within capacity; left unassigned for PM review.`,
+      };
+    }
+
+    const anyAvailable = scored
+      .filter((s) => s.hasCapacity)
+      .sort((a, b) => a.currentLoad - b.currentLoad);
+    const chosenAny = anyAvailable[0];
+    if (chosenAny) {
+      activeLoadByUser.set(chosenAny.member.userId, chosenAny.currentLoad + 1);
+      return { member: chosenAny.member, warning: null as string | null };
+    }
+
+    return {
+      member: null,
+      warning:
+        'All board members are currently at maxActiveCards capacity; left unassigned for PM review.',
+    };
   };
 
   const expiresAt = new Date(Date.now() + PROPOSAL_TTL_MS);
@@ -407,11 +905,12 @@ export async function generateSrsSprintPlan(
 
     const proposals = [];
     for (const task of tasks) {
-      const { member: matchedMember, isFallback } = pickMemberForRole(task.role);
+      const { member: matchedMember, warning: assignmentWarning } = pickMemberForRole(
+        task.role,
+        `${task.title} ${task.description}`,
+        task.suggestedAssigneeId,
+      );
       const assigneeIds = matchedMember ? [matchedMember.userId] : [];
-      const assignmentWarning = isFallback
-        ? `No board member with functionalRole "${task.role}" found; assigned fallback member ${matchedMember?.user.fullName ?? matchedMember?.user.email ?? 'default'}.`
-        : null;
       const payload = {
         listId: targetList.id,
         title: task.title,

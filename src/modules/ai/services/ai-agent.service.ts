@@ -306,6 +306,9 @@ export async function streamAgentChat(
                 model_name: byokConfig.modelName,
                 fallback_model_name: byokConfig.fallbackModelName,
                 api_key: byokConfig.apiKey,
+                ...(byokConfig.fallbackApiKey
+                  ? { fallback_api_key: byokConfig.fallbackApiKey }
+                  : {}),
               },
             }
           : {}),

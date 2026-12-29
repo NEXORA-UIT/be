@@ -74,9 +74,11 @@ const upsertLlmConfigSchema = z.object({
   modelName: z.string().trim().max(120).nullable().optional(),
   fallbackModelName: z.string().trim().max(120).nullable().optional(),
   apiKey: z.string().trim().min(6).max(512).optional(),
+  fallbackApiKey: z.string().trim().min(6).max(512).nullable().optional(),
   isEnabled: z.boolean().optional(),
 });
 const testLlmConfigSchema = z.object({
+  target: z.enum(['primary', 'fallback']).optional(),
   provider: llmProviderSchema.optional(),
   apiKey: z.string().trim().min(6).max(512).optional(),
 });
@@ -120,7 +122,12 @@ workspacesRouter.put(
     );
     const parsed = upsertLlmConfigSchema.safeParse(req.body);
     if (!parsed.success) {
-      throw new AppError(400, 'VALIDATION_ERROR', 'Invalid LLM configuration payload', parsed.error.issues);
+      throw new AppError(
+        400,
+        'VALIDATION_ERROR',
+        'Invalid LLM configuration payload',
+        parsed.error.issues,
+      );
     }
     const data = await upsertWorkspaceLlmConfig(workspaceId, req.auth.userId, parsed.data);
     res.json({ success: true, data });

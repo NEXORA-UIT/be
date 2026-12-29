@@ -704,22 +704,24 @@ model SystemAuditLog {
 }
 
 model WorkspaceLlmConfig {
-  id                String    @id @default(uuid()) @db.Uuid
-  workspaceId       String    @unique @db.Uuid
-  provider          String
-  fallbackProvider  String?
-  modelName         String?
-  fallbackModelName String?
-  encryptedApiKey   String
-  keyLast4          String
-  keyVersion        Int       @default(1)
-  isEnabled         Boolean   @default(true)
-  lastTestedAt      DateTime? @db.Timestamptz(3)
-  lastTestStatus    String?
-  updatedBy         String    @db.Uuid
-  createdAt         DateTime  @default(now()) @db.Timestamptz(3)
-  updatedAt         DateTime  @updatedAt @db.Timestamptz(3)
-  workspace         Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  id                      String    @id @default(uuid()) @db.Uuid
+  workspaceId             String    @unique @db.Uuid
+  provider                String
+  fallbackProvider        String?
+  modelName               String?
+  fallbackModelName       String?
+  encryptedApiKey         String
+  keyLast4                String
+  encryptedFallbackApiKey String?
+  fallbackKeyLast4        String?
+  keyVersion              Int       @default(1)
+  isEnabled               Boolean   @default(true)
+  lastTestedAt            DateTime? @db.Timestamptz(3)
+  lastTestStatus          String?
+  updatedBy               String    @db.Uuid
+  createdAt               DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt               DateTime  @updatedAt @db.Timestamptz(3)
+  workspace               Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
 }
 
 model AiUsageLog {
