@@ -231,8 +231,9 @@ export async function upsertWorkspaceLlmConfig(
   }
 
   const trimmedKey = input.apiKey!.trim();
+  const hasFallbackProvider = Boolean(input.fallbackProvider);
   const trimmedFallbackKey =
-    typeof input.fallbackApiKey === 'string' && input.fallbackApiKey.trim()
+    hasFallbackProvider && typeof input.fallbackApiKey === 'string' && input.fallbackApiKey.trim()
       ? input.fallbackApiKey.trim()
       : null;
   const created = await prisma.$transaction(async (tx) => {

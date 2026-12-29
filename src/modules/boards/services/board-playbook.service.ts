@@ -597,14 +597,22 @@ export async function callByokProviderForSrsPlan(
   try {
     return await invokeSingleByokProviderForSrsPlan(config, systemPrompt, userPrompt, fetchImpl);
   } catch (primaryError) {
-    const statusCode =
-      primaryError && typeof primaryError === 'object' && 'upstreamStatus' in primaryError
-        ? ((primaryError as { upstreamStatus?: number }).upstreamStatus ?? null)
-        : null;
+    const hasUpstreamStatus =
+      primaryError && typeof primaryError === 'object' && 'upstreamStatus' in primaryError;
+    const statusCode = hasUpstreamStatus
+      ? ((primaryError as { upstreamStatus?: number }).upstreamStatus ?? null)
+      : null;
+    // Do NOT fail over on HTTP 200 JSON/Zod parse errors (AppError without upstreamStatus)
+    const isNetworkOrTimeoutError =
+      !hasUpstreamStatus &&
+      !(primaryError instanceof AppError) &&
+      (primaryError instanceof TypeError ||
+        (primaryError instanceof Error &&
+          (primaryError.name === 'TimeoutError' || primaryError.name === 'AbortError')));
     const canFailover =
       Boolean(config.fallbackProvider) &&
       Boolean(config.fallbackApiKey) &&
-      shouldFallbackOnLlmStatus(statusCode);
+      (isNetworkOrTimeoutError || (statusCode !== null && shouldFallbackOnLlmStatus(statusCode)));
     if (!canFailover) {
       throw primaryError;
     }
