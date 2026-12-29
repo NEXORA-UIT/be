@@ -52,13 +52,21 @@ describe('Issue #20 HttpOnly Refresh Cookies & 2-Instance Redis Pub/Sub Socket.I
 
     try {
       process.env.NODE_ENV = 'production';
+      delete process.env.COOKIE_SECURE;
       setRefreshTokenCookie(fakeRes, 'prod-refresh-token');
       assert.equal(cookieCalls[0]?.name, REFRESH_TOKEN_COOKIE_NAME);
       assert.equal(cookieCalls[0]?.options.httpOnly, true);
       assert.equal(cookieCalls[0]?.options.sameSite, 'lax');
       assert.equal(cookieCalls[0]?.options.secure, true);
+
+      // Staging HTTPS override via COOKIE_SECURE=true even when NODE_ENV !== 'production'
+      process.env.NODE_ENV = 'staging';
+      process.env.COOKIE_SECURE = 'true';
+      setRefreshTokenCookie(fakeRes, 'staging-refresh-token');
+      assert.equal(cookieCalls[1]?.options.secure, true);
     } finally {
       process.env.NODE_ENV = prevEnv;
+      delete process.env.COOKIE_SECURE;
     }
 
     // 2. End-to-end HTTP login -> cookie refresh -> logout clears cookie
@@ -121,6 +129,23 @@ describe('Issue #20 HttpOnly Refresh Cookies & 2-Instance Redis Pub/Sub Socket.I
           /Expires=Thu, 01 Jan 1970/i.test(clearCookieHeader),
         'Expected refresh cookie to be cleared on logout',
       );
+
+      // Failed refresh with invalid cookie MUST clear the cookie
+      const badRefreshRes = await fetch(`${baseUrl}/api/v1/auth/refresh`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: `${REFRESH_TOKEN_COOKIE_NAME}=invalid.revoked.token`,
+        },
+        body: JSON.stringify({}),
+      });
+      assert.equal(badRefreshRes.status, 401);
+      const badClear = badRefreshRes.headers.get('set-cookie') ?? '';
+      assert.ok(
+        badClear.includes(`${REFRESH_TOKEN_COOKIE_NAME}=;`) ||
+          /Expires=Thu, 01 Jan 1970/i.test(badClear),
+        'Expected invalid refresh cookie to be cleared on failed refresh',
+      );
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
@@ -134,8 +159,14 @@ describe('Issue #20 HttpOnly Refresh Cookies & 2-Instance Redis Pub/Sub Socket.I
     const user = await prisma.user.create({
       data: { email: `pubsub-${randomUUID()}@issue20.test`, fullName: 'PubSub User' },
     });
-    userIds.push(user.id);
-    const { accessToken } = await issueTokens(user.id);
+    const bystander = await prisma.user.create({
+      data: { email: `bystander-${randomUUID()}@issue20.test`, fullName: 'Bystander User' },
+    });
+    userIds.push(user.id, bystander.id);
+    const [{ accessToken }, { accessToken: bystanderToken }] = await Promise.all([
+      issueTokens(user.id),
+      issueTokens(bystander.id),
+    ]);
 
     const server1: Server = http.createServer(app);
     const server2: Server = http.createServer(app);
@@ -154,6 +185,7 @@ describe('Issue #20 HttpOnly Refresh Cookies & 2-Instance Redis Pub/Sub Socket.I
     const socketServer1 = await attachSocketServer(server1);
 
     let client2: ClientSocket | undefined;
+    let bystanderClient: ClientSocket | undefined;
     try {
       client2 = createSocketClient(`http://127.0.0.1:${addr2.port}`, {
         path: '/realtime/socket.io',
@@ -161,17 +193,41 @@ describe('Issue #20 HttpOnly Refresh Cookies & 2-Instance Redis Pub/Sub Socket.I
         auth: { token: accessToken },
         extraHeaders: { origin: 'http://localhost:5173' },
       });
+      bystanderClient = createSocketClient(`http://127.0.0.1:${addr2.port}`, {
+        path: '/realtime/socket.io',
+        transports: ['websocket'],
+        auth: { token: bystanderToken },
+        extraHeaders: { origin: 'http://localhost:5173' },
+      });
 
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('Client 2 connect timeout')), 5_000);
-        client2!.once('connect', () => {
-          clearTimeout(timer);
-          resolve();
-        });
-        client2!.once('connect_error', (err) => {
-          clearTimeout(timer);
-          reject(err);
-        });
+      await Promise.all([
+        new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('Client 2 connect timeout')), 5_000);
+          client2!.once('connect', () => {
+            clearTimeout(timer);
+            resolve();
+          });
+          client2!.once('connect_error', (err) => {
+            clearTimeout(timer);
+            reject(err);
+          });
+        }),
+        new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('Bystander connect timeout')), 5_000);
+          bystanderClient!.once('connect', () => {
+            clearTimeout(timer);
+            resolve();
+          });
+          bystanderClient!.once('connect_error', (err) => {
+            clearTimeout(timer);
+            reject(err);
+          });
+        }),
+      ]);
+
+      const bystanderReceived: AiProposalUpdatedPayload[] = [];
+      bystanderClient.on('ai:proposal:updated', (p: AiProposalUpdatedPayload) => {
+        bystanderReceived.push(p);
       });
 
       const receivedPromise = new Promise<AiProposalUpdatedPayload>((resolve, reject) => {
@@ -190,13 +246,23 @@ describe('Issue #20 HttpOnly Refresh Cookies & 2-Instance Redis Pub/Sub Socket.I
         boardId: randomUUID(),
         proposalId: randomUUID(),
         status: 'PENDING',
+        actionType: 'CREATE_CARD',
       };
       emitAiProposalUpdated(user.id, expected);
 
       const received = await receivedPromise;
       assert.deepEqual(received, expected);
+
+      // Negative assertion: bystander user must NOT receive another user's ai:proposal:updated
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal(
+        bystanderReceived.length,
+        0,
+        'Bystander must not receive user-scoped proposal event',
+      );
     } finally {
       client2?.disconnect();
+      bystanderClient?.disconnect();
       await socketServer1.close();
       await socketServer2.close();
       await Promise.all([

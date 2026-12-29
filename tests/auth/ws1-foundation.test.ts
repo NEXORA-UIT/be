@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import { createCipheriv, createHash, randomBytes } from 'node:crypto';
 import { describe, it } from 'node:test';
-import { encryptSecret, decryptSecret } from '../../src/shared/utils/crypto.util.js';
+import {
+  encryptSecret,
+  decryptSecret,
+  validateEncryptionKeyring,
+} from '../../src/shared/utils/crypto.util.js';
 import {
   emitAiProposalUpdated,
   emitUserChange,
@@ -72,6 +76,29 @@ describe('WS-1 Backend Foundations', () => {
       const newCiphertext = encryptSecret('secret-from-k2');
       assert.ok(newCiphertext.startsWith('v1:k2:'));
       assert.equal(decryptSecret(newCiphertext), 'secret-from-k2');
+
+      // 4. Fail-fast when explicit KEY_ID is missing from keyring (even if legacy key is set)
+      process.env.OAUTH_TOKEN_ENCRYPTION_KEY = k1Hex;
+      process.env.OAUTH_TOKEN_ENCRYPTION_KEY_ID = 'k-missing';
+      assert.throws(
+        () => validateEncryptionKeyring(),
+        /was not found in OAUTH_TOKEN_ENCRYPTION_KEYS/,
+      );
+
+      // 5. Reject invalid kid containing ':'
+      process.env.OAUTH_TOKEN_ENCRYPTION_KEY_ID = 'bad:kid';
+      assert.throws(() => validateEncryptionKeyring(), /Invalid encryption key id/);
+
+      // 6. Sanitize malformed JSON errors without leaking secrets
+      process.env.OAUTH_TOKEN_ENCRYPTION_KEY_ID = 'k1';
+      process.env.OAUTH_TOKEN_ENCRYPTION_KEYS = '{"k1":"super_secret_leaked_in_json"';
+      assert.throws(
+        () => validateEncryptionKeyring(),
+        (err: unknown) =>
+          err instanceof Error &&
+          err.message.includes('Malformed JSON') &&
+          !err.message.includes('super_secret_leaked_in_json'),
+      );
     } finally {
       if (prevKey === undefined) delete process.env.OAUTH_TOKEN_ENCRYPTION_KEY;
       else process.env.OAUTH_TOKEN_ENCRYPTION_KEY = prevKey;

@@ -52,6 +52,7 @@ type SocketData = {
   accessExpiresAt: number;
   commandWindowStartedAt: number;
   commandCount: number;
+  boardIntentSeq: Map<string, number>;
 };
 
 type NexoraSocket = Socket<ClientEvents, ServerEvents, Record<string, never>, SocketData>;
@@ -157,6 +158,12 @@ export async function attachSocketServer(httpServer: HttpServer) {
   );
   const publisher = redis.duplicate();
   const subscriber = redis.duplicate();
+  publisher.on('error', (error: Error) => {
+    console.error('[realtime] Redis publisher error:', error.message);
+  });
+  subscriber.on('error', (error: Error) => {
+    console.error('[realtime] Redis subscriber error:', error.message);
+  });
   await Promise.all([publisher.connect(), subscriber.connect()]);
 
   const io = new Server<ClientEvents, ServerEvents, Record<string, never>, SocketData>(httpServer, {
@@ -182,6 +189,7 @@ export async function attachSocketServer(httpServer: HttpServer) {
       socket.data.accessExpiresAt = authentication.accessExpiresAt;
       socket.data.commandWindowStartedAt = Date.now();
       socket.data.commandCount = 0;
+      socket.data.boardIntentSeq = new Map<string, number>();
       next();
     } catch {
       next(socketError('AUTH_INVALID'));
@@ -214,9 +222,17 @@ export async function attachSocketServer(httpServer: HttpServer) {
         const boardId = isRecord(input) ? input.boardId : undefined;
         if (typeof boardId !== 'string' || boardId.length > 64)
           throw socketError('BOARD_FORBIDDEN');
+        const nextSeq = (typedSocket.data.boardIntentSeq.get(boardId) ?? 0) + 1;
+        typedSocket.data.boardIntentSeq.set(boardId, nextSeq);
+
         const access = await requireBoardAccess(typedSocket.data.userId, boardId);
         if (access.boardArchivedAt || access.workspaceArchivedAt) {
           throw socketError('BOARD_FORBIDDEN');
+        }
+        // Race guard: if board:leave (or another join) superseded this join while awaiting DB, abort
+        if (!typedSocket.connected || typedSocket.data.boardIntentSeq.get(boardId) !== nextSeq) {
+          acknowledge({ ok: false, code: 'JOIN_SUPERSEDED' });
+          return;
         }
         await typedSocket.join(BOARD_ROOM(boardId));
         acknowledge({ ok: true, data: { boardId } });
@@ -236,6 +252,8 @@ export async function attachSocketServer(httpServer: HttpServer) {
         acknowledge({ ok: false, code: 'RATE_LIMITED' });
         return;
       }
+      const nextSeq = (typedSocket.data.boardIntentSeq.get(boardId) ?? 0) + 1;
+      typedSocket.data.boardIntentSeq.set(boardId, nextSeq);
       await typedSocket.leave(BOARD_ROOM(boardId));
       acknowledge({ ok: true, data: { boardId } });
     });

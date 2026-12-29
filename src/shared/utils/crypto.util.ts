@@ -2,7 +2,17 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:
 
 const ALGORITHM = 'aes-256-gcm';
 const IV_LENGTH = 12;
+const AUTH_TAG_LENGTH = 16;
 const ENVELOPE_VERSION = 'v1';
+const VALID_KID_RE = /^[A-Za-z0-9._-]+$/;
+
+function assertValidKid(kid: string): void {
+  if (!VALID_KID_RE.test(kid)) {
+    throw new Error(
+      'Invalid encryption key id: must match /^[A-Za-z0-9._-]+$/ (colons and whitespace are forbidden)',
+    );
+  }
+}
 
 function deriveKeyBuffer(raw: string): Buffer {
   const trimmed = raw.trim();
@@ -18,34 +28,58 @@ function deriveKeyBuffer(raw: string): Buffer {
 
 function resolveKeyring(): { activeKid: string; keys: Map<string, Buffer> } {
   const keys = new Map<string, Buffer>();
-  const activeKid = process.env.OAUTH_TOKEN_ENCRYPTION_KEY_ID?.trim() || 'default';
+  const explicitKid = process.env.OAUTH_TOKEN_ENCRYPTION_KEY_ID?.trim() || undefined;
+  const activeKid = explicitKid ?? 'default';
+  assertValidKid(activeKid);
 
   const rawKeyring = process.env.OAUTH_TOKEN_ENCRYPTION_KEYS?.trim();
   if (rawKeyring) {
     if (rawKeyring.startsWith('{')) {
-      const parsed = JSON.parse(rawKeyring) as Record<string, string>;
-      for (const [kid, secret] of Object.entries(parsed)) {
-        if (kid.trim() && typeof secret === 'string' && secret.trim()) {
-          keys.set(kid.trim(), deriveKeyBuffer(secret));
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawKeyring);
+      } catch {
+        throw new Error('Malformed JSON in OAUTH_TOKEN_ENCRYPTION_KEYS');
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('OAUTH_TOKEN_ENCRYPTION_KEYS JSON must be a plain key-value object');
+      }
+      for (const [rawKid, secret] of Object.entries(parsed as Record<string, unknown>)) {
+        const kid = rawKid.trim();
+        if (!kid) continue;
+        assertValidKid(kid);
+        if (typeof secret !== 'string' || !secret.trim()) {
+          throw new Error(`Encryption key secret for kid "${kid}" must be a non-empty string`);
         }
+        keys.set(kid, deriveKeyBuffer(secret));
       }
     } else {
       for (const entry of rawKeyring.split(',')) {
-        const eqIdx = entry.indexOf('=');
-        if (eqIdx > 0) {
-          const kid = entry.slice(0, eqIdx).trim();
-          const secret = entry.slice(eqIdx + 1).trim();
-          if (kid && secret) {
-            keys.set(kid, deriveKeyBuffer(secret));
-          }
+        const trimmedEntry = entry.trim();
+        if (!trimmedEntry) continue;
+        const eqIdx = trimmedEntry.indexOf('=');
+        if (eqIdx <= 0) {
+          throw new Error('Malformed entry in OAUTH_TOKEN_ENCRYPTION_KEYS (expected kid=secret)');
         }
+        const kid = trimmedEntry.slice(0, eqIdx).trim();
+        const secret = trimmedEntry.slice(eqIdx + 1).trim();
+        assertValidKid(kid);
+        if (!secret) {
+          throw new Error(`Encryption key secret for kid "${kid}" must be non-empty`);
+        }
+        keys.set(kid, deriveKeyBuffer(secret));
       }
     }
   }
 
   const primaryConfigured = process.env.OAUTH_TOKEN_ENCRYPTION_KEY?.trim();
-  if (primaryConfigured && !keys.has(activeKid)) {
-    keys.set(activeKid, deriveKeyBuffer(primaryConfigured));
+  if (primaryConfigured) {
+    // Only bind legacy OAUTH_TOKEN_ENCRYPTION_KEY under 'default' (or when no keyring & no explicit mismatch)
+    if (!rawKeyring && !keys.has(activeKid)) {
+      keys.set(activeKid, deriveKeyBuffer(primaryConfigured));
+    } else if (!keys.has('default')) {
+      keys.set('default', deriveKeyBuffer(primaryConfigured));
+    }
   }
 
   if (keys.size === 0 && process.env.NODE_ENV !== 'production') {
@@ -58,21 +92,35 @@ function resolveKeyring(): { activeKid: string; keys: Map<string, Buffer> } {
     }
   }
 
-  if (!keys.has(activeKid)) {
-    if (keys.size > 0) {
-      const firstKid = keys.keys().next().value as string;
-      return { activeKid: firstKid, keys };
-    }
+  if (keys.size === 0) {
     throw new Error(
       'OAUTH_TOKEN_ENCRYPTION_KEY is required for token encryption in production (JWT_ACCESS_SECRET fallback is dev/test only)',
     );
   }
 
+  // Fail-fast if an explicit OAUTH_TOKEN_ENCRYPTION_KEY_ID is configured but missing from keyring
+  if (explicitKid && !keys.has(explicitKid)) {
+    throw new Error(
+      `Configured OAUTH_TOKEN_ENCRYPTION_KEY_ID "${explicitKid}" was not found in OAUTH_TOKEN_ENCRYPTION_KEYS`,
+    );
+  }
+
+  if (!keys.has(activeKid)) {
+    const firstKid = keys.keys().next().value as string;
+    return { activeKid: firstKid, keys };
+  }
+
   return { activeKid, keys };
 }
 
+export function validateEncryptionKeyring(): void {
+  resolveKeyring();
+}
+
 function decryptWithKey(key: Buffer, ivPart: string, tagPart: string, dataPart: string): string {
-  const decipher = createDecipheriv(ALGORITHM, key, Buffer.from(ivPart, 'base64url'));
+  const decipher = createDecipheriv(ALGORITHM, key, Buffer.from(ivPart, 'base64url'), {
+    authTagLength: AUTH_TAG_LENGTH,
+  });
   decipher.setAuthTag(Buffer.from(tagPart, 'base64url'));
   const decrypted = Buffer.concat([
     decipher.update(Buffer.from(dataPart, 'base64url')),
@@ -85,7 +133,7 @@ export function encryptSecret(plaintext: string): string {
   const { activeKid, keys } = resolveKeyring();
   const key = keys.get(activeKid)!;
   const iv = randomBytes(IV_LENGTH);
-  const cipher = createCipheriv(ALGORITHM, key, iv);
+  const cipher = createCipheriv(ALGORITHM, key, iv, { authTagLength: AUTH_TAG_LENGTH });
   const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
   const authTag = cipher.getAuthTag();
 

@@ -12,6 +12,9 @@ export type AiProposalUpdatedPayload = {
   boardId: string;
   proposalId: string;
   status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'EXPIRED';
+  actionType?: string;
+  decidedBy?: string;
+  conversationId?: string | null;
 };
 
 type RealtimeGateway = {

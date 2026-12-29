@@ -1,5 +1,7 @@
 import type { Request, Response } from 'express';
 import { randomUUID } from 'node:crypto';
+import { parseAllowedOrigins } from '../../../app.js';
+import { authConfig } from '../../../config/auth.config.js';
 import { attachmentStorage } from '../../../infrastructure/storage/attachment-storage.js';
 import { assertValidAttachmentStorageKey } from '../../../infrastructure/storage/object-storage.js';
 import { AppError } from '../../../shared/errors/app.error.js';
@@ -30,12 +32,19 @@ export async function registerController(request: Request, response: Response) {
 }
 
 export const REFRESH_TOKEN_COOKIE_NAME = 'nexora_refresh_token';
-const REFRESH_COOKIE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+const REFRESH_COOKIE_MAX_AGE_MS = authConfig.refreshTtlSeconds * 1000;
+
+export function isRefreshCookieSecure(): boolean {
+  const override = process.env.COOKIE_SECURE?.trim().toLowerCase();
+  if (override === 'true') return true;
+  if (override === 'false') return false;
+  return process.env.NODE_ENV === 'production';
+}
 
 export function setRefreshTokenCookie(response: Response, refreshToken: string): void {
   response.cookie(REFRESH_TOKEN_COOKIE_NAME, refreshToken, {
     httpOnly: true,
-    secure: process.env.NODE_ENV === 'production',
+    secure: isRefreshCookieSecure(),
     sameSite: 'lax',
     path: '/api/v1/auth',
     maxAge: REFRESH_COOKIE_MAX_AGE_MS,
@@ -45,7 +54,7 @@ export function setRefreshTokenCookie(response: Response, refreshToken: string):
 export function clearRefreshTokenCookie(response: Response): void {
   response.clearCookie(REFRESH_TOKEN_COOKIE_NAME, {
     httpOnly: true,
-    secure: process.env.NODE_ENV === 'production',
+    secure: isRefreshCookieSecure(),
     sameSite: 'lax',
     path: '/api/v1/auth',
   });
@@ -67,18 +76,36 @@ export async function loginController(request: Request, response: Response) {
 }
 
 export async function refreshController(request: Request, response: Response) {
+  const bodyToken = (request.body as RefreshDto | undefined)?.refreshToken;
   const cookieToken =
     typeof request.cookies?.[REFRESH_TOKEN_COOKIE_NAME] === 'string'
       ? request.cookies[REFRESH_TOKEN_COOKIE_NAME]
       : undefined;
-  const bodyToken = (request.body as RefreshDto | undefined)?.refreshToken;
-  const refreshToken = cookieToken || bodyToken;
+
+  // Defense-in-depth CSRF Origin check when authenticating via HttpOnly cookie
+  if (!bodyToken && cookieToken) {
+    const origin = request.headers.origin?.replace(/\/+$/, '');
+    if (origin) {
+      const allowed = parseAllowedOrigins();
+      if (!allowed.includes(origin)) {
+        throw new AppError(403, 'FORBIDDEN_ORIGIN', 'Origin not allowed for cookie refresh');
+      }
+    }
+  }
+
+  // Prefer explicit body token over cookie so a stale cookie cannot override a fresh body token
+  const refreshToken = bodyToken || cookieToken;
   if (!refreshToken) {
     throw new AppError(401, 'INVALID_REFRESH_TOKEN', 'Refresh token is required');
   }
-  const tokens = await refresh(refreshToken);
-  setRefreshTokenCookie(response, tokens.refreshToken);
-  response.status(200).json({ success: true, data: tokens });
+  try {
+    const tokens = await refresh(refreshToken);
+    setRefreshTokenCookie(response, tokens.refreshToken);
+    response.status(200).json({ success: true, data: tokens });
+  } catch (error) {
+    clearRefreshTokenCookie(response);
+    throw error;
+  }
 }
 
 export async function logoutController(request: Request, response: Response) {
@@ -106,6 +133,7 @@ export async function updateCurrentUserController(request: Request, response: Re
 export async function changePasswordController(request: Request, response: Response) {
   const { oldPassword, newPassword } = request.body as ChangePasswordDto;
   await changePassword(request.auth.userId, oldPassword, newPassword);
+  clearRefreshTokenCookie(response);
   response.status(200).json({ success: true, data: {} });
 }
 
@@ -118,6 +146,7 @@ export async function forgotPasswordController(request: Request, response: Respo
 export async function resetPasswordController(request: Request, response: Response) {
   const { token, newPassword } = request.body as ResetPasswordDto;
   await resetPassword(token, newPassword);
+  clearRefreshTokenCookie(response);
   response.status(200).json({ success: true, data: {} });
 }
 

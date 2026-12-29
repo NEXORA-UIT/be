@@ -301,28 +301,36 @@ export async function broadcastAiProposalUpdated(
     conversationId?: string | null;
   },
 ) {
-  const recipients = new Set<string>([requestedBy]);
+  const recipients = new Set<string>();
   try {
     const board = await prisma.board.findUnique({
       where: { id: boardId },
       select: {
         workspaceId: true,
         memberships: {
-          where: { role: 'PM' },
-          select: { userId: true },
+          select: { userId: true, role: true },
         },
       },
     });
     if (board) {
-      for (const m of board.memberships) recipients.add(m.userId);
       const owners = await prisma.workspaceMembership.findMany({
         where: { workspaceId: board.workspaceId, role: 'OWNER', endedAt: null },
         select: { userId: true },
       });
-      for (const o of owners) recipients.add(o.userId);
+      const ownerIds = new Set(owners.map((o) => o.userId));
+      const memberIds = new Set(board.memberships.map((m) => m.userId));
+
+      for (const m of board.memberships) {
+        if (m.role === 'PM') recipients.add(m.userId);
+      }
+      for (const oid of ownerIds) recipients.add(oid);
+      // Only notify requestedBy if they still have active board membership or workspace ownership
+      if (memberIds.has(requestedBy) || ownerIds.has(requestedBy)) {
+        recipients.add(requestedBy);
+      }
     }
   } catch {
-    // Fallback to requestedBy if lookup fails
+    // Do not leak events to unverified recipients if lookup fails
   }
 
   for (const recipientId of recipients) {
