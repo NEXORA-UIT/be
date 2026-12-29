@@ -395,7 +395,24 @@ export async function attachSocketServer(httpServer: HttpServer) {
     close: async () => {
       unregisterGateway();
       await new Promise<void>((resolve) => io.close(() => resolve()));
-      await Promise.all([publisher.quit(), subscriber.quit()]);
+      // Bound Redis adapter teardown: fall back to disconnect() if quit() hangs.
+      await Promise.all(
+        [publisher, subscriber].map(async (client) => {
+          let timer: NodeJS.Timeout | undefined;
+          try {
+            await Promise.race([
+              client.quit(),
+              new Promise<never>((_, reject) => {
+                timer = setTimeout(() => reject(new Error('redis quit timeout')), 1_500);
+              }),
+            ]);
+          } catch {
+            client.destroy?.();
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+        }),
+      );
     },
   };
 }

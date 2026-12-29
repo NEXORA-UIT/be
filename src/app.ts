@@ -79,6 +79,9 @@ app.use(
 
 app.use(cookieParser());
 
+// NOTE: uses express-rate-limit's default in-process MemoryStore, so limits are per-replica
+// (single-replica deployments only). For multi-replica deployments attach a shared Redis store
+// (e.g. rate-limit-redis) via the store option. panic-revoke already uses a Redis Lua limiter.
 const globalApiRateLimiter = rateLimit({
   windowMs: parsePositiveInt(process.env.RATE_LIMIT_WINDOW_MS, 60_000),
   limit: parsePositiveInt(process.env.RATE_LIMIT_MAX_REQUESTS, 300),
@@ -88,7 +91,8 @@ const globalApiRateLimiter = rateLimit({
     process.env.NODE_ENV === 'test' ||
     process.env.DISABLE_GLOBAL_RATE_LIMIT?.toLowerCase() === 'true' ||
     request.path.startsWith('/internal/') ||
-    request.path === '/github/webhooks',
+    request.path === '/github/webhooks' ||
+    request.path === '/github/webhooks/',
   message: {
     success: false,
     error: {

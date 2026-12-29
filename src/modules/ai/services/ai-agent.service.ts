@@ -633,7 +633,9 @@ export async function streamAgentChat(
           workspaceId: access.workspaceId,
           boardId,
           userId,
-          error: usageError instanceof Error ? usageError.message : String(usageError),
+          error: redactSecrets(
+            usageError instanceof Error ? usageError.message : String(usageError),
+          ),
         });
       }
 

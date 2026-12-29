@@ -39,21 +39,19 @@ try {
       const httpClosed = new Promise<void>((resolve) => {
         httpServer.close(() => resolve());
       });
-      await Promise.race([
-        Promise.allSettled([realtime.close()]),
-        new Promise<void>((resolve) => {
-          const t = setTimeout(resolve, 3_000);
-          t.unref();
-        }),
-      ]);
       httpServer.closeIdleConnections?.();
-      await Promise.race([
-        httpClosed,
-        new Promise<void>((resolve) => {
-          const t = setTimeout(resolve, 3_000);
-          t.unref();
-        }),
-      ]);
+      let graceTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled([realtime.close(), httpClosed]),
+          new Promise<void>((resolve) => {
+            graceTimer = setTimeout(resolve, 3_000);
+            graceTimer.unref();
+          }),
+        ]);
+      } finally {
+        if (graceTimer) clearTimeout(graceTimer);
+      }
       httpServer.closeAllConnections?.();
 
       let hadError = false;
