@@ -540,7 +540,26 @@ export async function streamAgentChat(
 
   if (!upstream.ok || !upstream.body) {
     const status = upstream.status >= 400 && upstream.status < 500 ? upstream.status : 502;
-    throw new AppError(status, 'AI_AGENT_ERROR', `AI agent returned HTTP ${upstream.status}`);
+    let errorCode = 'AI_AGENT_ERROR';
+    let errorMessage = `AI agent returned HTTP ${upstream.status}`;
+    try {
+      const payload = (await upstream.json()) as {
+        detail?: { code?: unknown; message?: unknown } | string;
+      };
+      if (
+        payload.detail &&
+        typeof payload.detail === 'object' &&
+        (payload.detail.code === 'KB_REINDEX_REQUIRED' || payload.detail.code === 'KB_REINDEXING')
+      ) {
+        errorCode = payload.detail.code;
+        if (typeof payload.detail.message === 'string' && payload.detail.message.trim()) {
+          errorMessage = payload.detail.message;
+        }
+      }
+    } catch {
+      // Fall back to generic HTTP status message when upstream body is not JSON.
+    }
+    throw new AppError(status, errorCode, errorMessage);
   }
 
   response.status(200);

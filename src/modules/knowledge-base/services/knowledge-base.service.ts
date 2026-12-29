@@ -158,7 +158,7 @@ export async function uploadKnowledgeDocument(
       mimeType: validated.mimeType,
       fileSize: BigInt(file.buffer.byteLength),
       checksum,
-      status: DocumentStatus.PROCESSING,
+      status: DocumentStatus.PENDING,
       processingGeneration,
       chunkCount: 0,
       metadata: {},
@@ -188,7 +188,6 @@ export async function uploadKnowledgeDocument(
           ? aiResult.chunk_count
           : created.chunkCount,
         processingGeneration: aiResult.processing_generation ?? processingGeneration,
-        metadata: {},
       },
       include: { uploader: { select: { fullName: true } } },
     });
@@ -287,7 +286,6 @@ export async function retryKnowledgeDocument(
           ? aiResult.chunk_count
           : document.chunkCount,
         processingGeneration: aiResult.processing_generation ?? nextGeneration,
-        metadata: {},
       },
       include: { uploader: { select: { fullName: true } } },
     });
