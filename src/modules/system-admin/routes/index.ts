@@ -1,4 +1,4 @@
-﻿import { SystemRole, UserStatus } from '@prisma/client';
+import { SystemRole, UserStatus } from '@prisma/client';
 import {
   Router,
   type NextFunction,

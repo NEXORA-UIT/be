@@ -177,7 +177,7 @@ const MAX_NON_PEM_HOLDBACK_CHARS = 4096;
 const PEM_BEGIN_RE = new RegExp(`-----BEGIN${PEM_LABEL_SEPARATOR}${PEM_HEADER_PATTERN}PRIVATE KEY(?: BLOCK)?-----`, 'i');
 const PEM_END_RE = new RegExp(`-----END${PEM_LABEL_SEPARATOR}${PEM_HEADER_PATTERN}PRIVATE KEY(?: BLOCK)?-----`, 'i');
 // Max chars a `-----BEGIN <header>` may span before we stop treating it as a pending PEM header.
-const MAX_PEM_HEADER_SPAN = 300;
+const MAX_PEM_HEADER_SPAN = 1_100;
 
 /**
  * Returns the largest cut position <= `cut` that does not split any occurrence of the canary
@@ -261,7 +261,7 @@ export function createDlpStreamRedactor(minHoldbackChars: number = STREAM_DLP_WI
           input = combined.slice(endMatch.index + endMatch[0].length);
           continue;
         }
-        // Keep only the last ~340 chars to detect split -----END ... PRIVATE KEY----- without unbounded RAM
+        // Keep a bounded suffix to detect split -----END ... PRIVATE KEY----- without unbounded RAM
         pemTail = combined.slice(-(MAX_PEM_HEADER_SPAN + 40));
         return out;
       }

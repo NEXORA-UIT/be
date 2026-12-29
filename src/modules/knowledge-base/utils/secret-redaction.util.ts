@@ -1,24 +1,25 @@
 // Token boundary: not preceded by an alphanumeric (spares task-*, disk-*, flask-*, risk-*, ask-*),
 // but still matches right after JSON-escaped control sequences such as `\nsk-proj-...`.
-const TOKEN_BOUNDARY = String.raw`(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))`;
+const TOKEN_BOUNDARY = String.raw`(?:(?<![A-Za-z0-9])|(?<=\\[nrtbf]|\\u000[9a-dA-D]))`;
 
 // Header of a PEM private key: letters, digits, space, `_`, `-` and CR/LF (raw or JSON-escaped),
-// up to 256 chars (RSA-OAEP, ENCRYPTED, PGP ... PRIVATE KEY BLOCK, long vendor headers).
-export const PEM_HEADER_PATTERN = String.raw`(?:[A-Za-z0-9 _\r\n]|-(?!-)|\\[rn]){0,256}?`;
+// up to 512 tokens (RSA-OAEP, ENCRYPTED, PGP ... PRIVATE KEY BLOCK, long vendor headers).
+export const PEM_HEADER_PATTERN = String.raw`(?:[A-Za-z0-9 _\r\n]|-(?!-)|\\[rn]){0,512}?`;
 export const PEM_LABEL_SEPARATOR = String.raw`(?:[ \t\r\n]|\\[rn])+`;
 
 // Database / cache / broker URI schemes (case-insensitive, also JSON-escaped `:\/\/`).
-const URI_SCHEMES = String.raw`(?:postgres(?:ql)?|mysql|mariadb|mssql|sqlserver|redis(?:s)?|mongodb(?:\+srv)?|amqps?)`;
-const URI_SEPARATOR = String.raw`:(?:\/\/|\\\/\\\/|\\\\\/\\\\\/)`;
+const URI_SCHEMES = String.raw`(?:postgres(?:ql)?(?:\+[a-z][a-z0-9_]*)?|mysql2?|cockroachdb|mariadb|mssql|sqlserver|redis(?:s)?|mongodb(?:\+srv)?|amqps?)`;
+const URI_SEPARATOR = String.raw`:(?:\\{0,3}\/){2}`;
 /** Case-insensitive hint that a connection URI scheme is present (kept separate from token hints). */
 export const SECRET_URI_HINT_RE = new RegExp(`${URI_SCHEMES}${URI_SEPARATOR}`, 'i');
 
 // Provider API key shapes. Plain `sk-<kebab-case-identifier>` / `sk_snake_case` are NOT secrets.
-const SK_KEY = String.raw`(?:sk-(?:proj|live|test|ant|svcacct|admin)-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9]{20,}|sk_(?:live|test|proj)_[A-Za-z0-9_-]{12,})`;
+const SK_KEY = String.raw`(?:sk-(?:proj|live|test|ant|svcacct|admin)-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9]{20,}|sk_(?:live|test|proj|admin|ant)_[A-Za-z0-9_-]{12,})`;
 
 /** Case-sensitive hint that a (possibly partial) API token / JWT / PEM header is present. */
-export const SECRET_TOKEN_HINT_RE =
-  /(?:-----BEGIN|eyJ|sk-(?:proj|live|test|ant|svcacct|admin)-|sk-[A-Za-z0-9]{20,}|sk_(?:live|test|proj)_|gh[pousr]_|github_pat_|AKIA|AIza)/;
+export const SECRET_TOKEN_HINT_RE = new RegExp(
+  String.raw`${TOKEN_BOUNDARY}(?:-----BEGIN|ey[IJ]|sk-(?:proj|live|test|ant|svcacct|admin)-|sk-[A-Za-z0-9]{20,}|sk_(?:live|test|proj|admin|ant)_|gh[pousr]_|github_pat_|AKIA|AIza)`,
+);
 
 const SECRET_PATTERNS: RegExp[] = [
   // Complete PEM private key block
@@ -30,7 +31,7 @@ const SECRET_PATTERNS: RegExp[] = [
   new RegExp(String.raw`-----BEGIN${PEM_LABEL_SEPARATOR}${PEM_HEADER_PATTERN}PRIVATE KEY(?: BLOCK)?-----[\s\S]*$`, 'gi'),
   // JWT tokens (including trailing base64 '=' padding)
   new RegExp(
-    String.raw`${TOKEN_BOUNDARY}eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+=*`,
+    String.raw`${TOKEN_BOUNDARY}ey[JI][A-Za-z0-9_-]+\.ey[JI][A-Za-z0-9_-]+\.[A-Za-z0-9_-]+=*`,
     'g',
   ),
   // Database / cache / broker connection URIs

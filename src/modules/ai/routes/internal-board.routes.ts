@@ -7,7 +7,7 @@ import { AppError } from '../../../shared/errors/app.error.js';
 import { requireInternalServiceKey } from '../../github/routes/index.js';
 
 const uuid = z.string().uuid();
-const limitSchema = z.coerce.number().int().min(1).max(50).default(20);
+const limitSchema = z.coerce.number().int().min(1).max(200).default(20);
 
 function boardIdParam(request: Request): string {
   const parsed = uuid.safeParse(request.params.boardId);
@@ -87,8 +87,12 @@ async function handleCardsSearch(request: Request, response: Response) {
   if (!board) throw accessErrors.notFound('Board');
 
   const parsedLimit = limitSchema.safeParse(request.query.limit);
-  if (!parsedLimit.success) throw new AppError(400, 'VALIDATION_ERROR', 'limit must be 1..50');
+  if (!parsedLimit.success) throw new AppError(400, 'VALIDATION_ERROR', 'limit must be 1..200');
   const limit = parsedLimit.data;
+  const parsedOffset = z.coerce.number().int().min(0).max(2_147_483_647).default(0)
+    .safeParse(request.query.offset);
+  if (!parsedOffset.success) throw new AppError(400, 'VALIDATION_ERROR', 'Invalid offset');
+  const offset = parsedOffset.data;
 
   const query = typeof request.query.query === 'string' ? request.query.query.trim() : '';
   const statusGroupRaw =
@@ -148,7 +152,8 @@ async function handleCardsSearch(request: Request, response: Response) {
     prisma.card.count({ where }),
     prisma.card.findMany({
       where,
-      orderBy: [{ updatedAt: 'desc' }],
+      orderBy: [{ updatedAt: 'desc' }, { id: 'asc' }],
+      skip: offset,
       take: limit,
       select: {
         id: true,
@@ -180,7 +185,7 @@ async function handleCardsSearch(request: Request, response: Response) {
       ),
     })),
     total_count: totalCount,
-    has_more: totalCount > cards.length,
+    has_more: totalCount > offset + cards.length,
   });
 }
 
@@ -201,7 +206,7 @@ aiInternalBoardRouter.get(
     if (!board) throw accessErrors.notFound('Board');
 
     const parsedLimit = limitSchema.safeParse(request.query.limit);
-    if (!parsedLimit.success) throw new AppError(400, 'VALIDATION_ERROR', 'limit must be 1..50');
+    if (!parsedLimit.success) throw new AppError(400, 'VALIDATION_ERROR', 'limit must be 1..200');
     const limit = parsedLimit.data;
     const query = typeof request.query.query === 'string' ? request.query.query.trim() : '';
     const requestedUserIdRaw =
@@ -212,9 +217,7 @@ aiInternalBoardRouter.get(
     // Scope strictly to board-linked notes (converted to cards on this board) plus,
     // when an explicit board-member user_id is passed, that requesting user's own unconverted notes.
     // Never leak other members' personal unconverted QuickNotes.
-    const scopeOr: Record<string, unknown>[] = [
-      { convertedCard: { boardId, deletedAt: null } },
-    ];
+    const scopeOr: Record<string, unknown>[] = [{ convertedCard: { boardId, deletedAt: null } }];
     if (requestedUserId && memberIds.has(requestedUserId)) {
       scopeOr.push({ userId: requestedUserId, convertedAt: null });
     }

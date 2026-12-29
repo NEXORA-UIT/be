@@ -8,6 +8,7 @@ import {
   type GitHubOAuthStartDto,
 } from '../dto/github-oauth.schema.js';
 import { completeGitHubOAuth, startGitHubOAuth } from '../services/github-oauth.service.js';
+import { setRefreshTokenCookie } from './auth.controller.js';
 
 export async function startGitHubOAuthController(request: Request, response: Response) {
   const body = (request.body ?? {}) as Partial<GitHubOAuthStartDto>;
@@ -50,6 +51,10 @@ export async function handleGitHubOAuthCallbackController(request: Request, resp
     loginToken: state,
     currentUserId: request.auth?.userId,
   });
+
+  if (result.mode === 'login' && 'refreshToken' in result && result.refreshToken) {
+    setRefreshTokenCookie(response, result.refreshToken);
+  }
 
   response.status(200).json({ success: true, data: result });
 }
