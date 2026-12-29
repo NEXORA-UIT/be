@@ -166,6 +166,140 @@ function redactJsonValue(value: unknown): unknown {
   return value;
 }
 
+export const STREAM_DLP_WINDOW_CHARS = 192;
+const MAX_NON_PEM_HOLDBACK_CHARS = 4096;
+const PEM_BEGIN_RE = /-----begin [a-z0-9 ]{0,40}private key-----/i;
+const PEM_END_RE = /-----end [a-z0-9 ]{0,40}private key-----/i;
+const SECRET_TOKEN_HINT_RE =
+  /(?:-----begin|eyJ|sk-(?:proj-|live-|test-)?|gh[pousr]_|github_pat_|AKIA|AIza|(?:postgres(?:ql)?|redis(?:s)?|mongodb(?:\+srv)?):(?:\/\/|\\\/\\\/))/i;
+
+/**
+ * Stateful streaming DLP redactor.
+ * Invariant: NEVER overwrites the raw holdback buffer with already-redacted text.
+ * - Only flushes complete whitespace-delimited prefixes while keeping trailing raw bytes untouched,
+ *   so partial secret prefixes (`sk-proj-`, `ghp_`, `AIza`, `eyJ...`, `postgres://`) are never
+ *   replaced before their full tail arrives.
+ * - Enters `inPemBlock` on case-insensitive `-----BEGIN ... PRIVATE KEY-----` and discards ALL
+ *   bytes (even > 8,192 chars) until `-----END ... PRIVATE KEY-----` or EOF, emitting `[REDACTED]`.
+ * - Bounds non-PEM holdback memory: if a single non-whitespace token exceeds `MAX_NON_PEM_HOLDBACK_CHARS`
+ *   and looks like a secret, enters `inSecretToken` and swallows until whitespace, emitting `[REDACTED]`.
+ */
+export function createDlpStreamRedactor(minHoldbackChars: number = STREAM_DLP_WINDOW_CHARS) {
+  let rawBuffer = '';
+  let inPemBlock = false;
+  let pemTail = '';
+  let inSecretToken = false;
+
+  const push = (chunk: string): string => {
+    if (!chunk) return '';
+    let out = '';
+    let input = chunk;
+
+    while (input.length > 0) {
+      if (inPemBlock) {
+        const combined = pemTail + input;
+        const endMatch = PEM_END_RE.exec(combined);
+        if (endMatch) {
+          out += '[REDACTED]';
+          inPemBlock = false;
+          pemTail = '';
+          input = combined.slice(endMatch.index + endMatch[0].length);
+          continue;
+        }
+        // Keep only the last 96 chars to detect split -----END ... PRIVATE KEY----- without unbounded RAM
+        pemTail = combined.slice(-96);
+        return out;
+      }
+
+      if (inSecretToken) {
+        const wsIdx = input.search(/\s/);
+        if (wsIdx === -1) {
+          return out;
+        }
+        inSecretToken = false;
+        input = input.slice(wsIdx);
+        continue;
+      }
+
+      rawBuffer += input;
+      input = '';
+
+      // Check for PEM start (case-insensitive) anywhere in rawBuffer
+      const pemStartIdx = rawBuffer.search(PEM_BEGIN_RE);
+      if (pemStartIdx !== -1) {
+        if (pemStartIdx > 0) {
+          out += redactSecrets(rawBuffer.slice(0, pemStartIdx));
+        }
+        const pemRest = rawBuffer.slice(pemStartIdx);
+        rawBuffer = '';
+        inPemBlock = true;
+        pemTail = '';
+        input = pemRest;
+        continue;
+      }
+
+      // Check for partial `-----begin` prefix near end of rawBuffer so we hold it back
+      const partialBeginIdx = rawBuffer.toLowerCase().lastIndexOf('-----');
+      const canaryToken = process.env.NEXORA_CANARY_TOKEN?.trim() ?? '';
+      const effectiveHoldback = Math.max(minHoldbackChars, canaryToken.length + 16);
+
+      if (rawBuffer.length <= effectiveHoldback) {
+        break;
+      }
+
+      const maxFlushPos = rawBuffer.length - effectiveHoldback;
+      // Find the last whitespace character at or before maxFlushPos so we NEVER split a token mid-secret
+      let cutPos = -1;
+      for (let i = maxFlushPos; i >= 0; i--) {
+        if (/\s/.test(rawBuffer[i]!)) {
+          cutPos = i + 1; // include the whitespace in the flushed prefix
+          break;
+        }
+      }
+
+      if (partialBeginIdx !== -1 && cutPos > partialBeginIdx) {
+        cutPos = partialBeginIdx;
+      }
+
+      if (cutPos > 0) {
+        const prefix = rawBuffer.slice(0, cutPos);
+        rawBuffer = rawBuffer.slice(cutPos);
+        out += redactSecrets(prefix);
+      } else if (rawBuffer.length > MAX_NON_PEM_HOLDBACK_CHARS) {
+        // Huge single non-whitespace token exceeding cap
+        if (SECRET_TOKEN_HINT_RE.test(rawBuffer)) {
+          out += '[REDACTED]';
+          rawBuffer = '';
+          inSecretToken = true;
+        } else {
+          const safePrefix = rawBuffer.slice(0, rawBuffer.length - effectiveHoldback);
+          rawBuffer = rawBuffer.slice(safePrefix.length);
+          out += redactSecrets(safePrefix);
+        }
+      }
+    }
+
+    return out;
+  };
+
+  const finalize = (): string => {
+    let out = '';
+    if (inPemBlock) {
+      out += '[REDACTED]';
+      inPemBlock = false;
+      pemTail = '';
+    }
+    if (rawBuffer.length > 0) {
+      out += redactSecrets(rawBuffer);
+      rawBuffer = '';
+    }
+    inSecretToken = false;
+    return out;
+  };
+
+  return { push, finalize };
+}
+
 function writeSse(response: Response, event: string, data: unknown) {
   if (response.writableEnded) return;
   const serialized =
@@ -333,10 +467,15 @@ export async function streamAgentChat(
 
   const reader = upstream.body.getReader();
   const decoder = new TextDecoder();
+  const failClosedFirewall =
+    Boolean(process.env.PROMPT_FIREWALL_URL?.trim()) &&
+    process.env.PROMPT_FIREWALL_FAIL_CLOSED?.toLowerCase() === 'true';
+  const dlpStreamer = createDlpStreamRedactor(STREAM_DLP_WINDOW_CHARS);
   let buffer = '';
   let donePayload: Record<string, unknown> | null = null;
   let hadError = false;
   let accumulatedDelta = '';
+  let streamedDeltaChars = 0;
 
   try {
     while (true) {
@@ -350,7 +489,7 @@ export async function streamAgentChat(
         let parsedFrame: unknown = null;
         let isJson = false;
         try {
-          parsedFrame = redactJsonValue(JSON.parse(frame.data));
+          parsedFrame = JSON.parse(frame.data);
           isJson = true;
         } catch {
           parsedFrame = redactSecrets(frame.data);
@@ -359,7 +498,7 @@ export async function streamAgentChat(
         if (frame.event === 'done') {
           donePayload =
             isJson && parsedFrame && typeof parsedFrame === 'object'
-              ? (parsedFrame as Record<string, unknown>)
+              ? (redactJsonValue(parsedFrame) as Record<string, unknown>)
               : { answer: accumulatedDelta };
           continue;
         }
@@ -368,11 +507,20 @@ export async function streamAgentChat(
           const text = (parsedFrame as { text?: unknown }).text;
           if (typeof text === 'string' && text.length > 0) {
             accumulatedDelta += text;
+            // When PROMPT_FIREWALL_FAIL_CLOSED=true, buffer until sidecar scan succeeds
+            // so 0 unverified bytes are streamed if the sidecar is unavailable.
+            if (!failClosedFirewall) {
+              const safeChunk = dlpStreamer.push(text);
+              if (safeChunk) {
+                writeSse(response, 'delta', { text: safeChunk });
+                streamedDeltaChars += safeChunk.length;
+              }
+            }
           }
           continue;
         }
 
-        writeSse(response, frame.event, parsedFrame);
+        writeSse(response, frame.event, isJson ? redactJsonValue(parsedFrame) : parsedFrame);
 
         if (frame.event === 'error') {
           hadError = true;
@@ -390,12 +538,22 @@ export async function streamAgentChat(
         boardId,
       };
       const firewallScan = await scanOutputWithFirewall(rawAnswerText, fetchImpl, firewallContext);
-      if (firewallScan.alertTriggered || firewallScan.canaryLeaked) {
+      if (firewallScan.canaryLeaked) {
+        console.warn('[security] prompt-firewall CANARY_LEAK detected — aborting stream', {
+          boardId,
+          userId,
+        });
+        writeSse(response, 'error', {
+          code: 'CANARY_LEAK_DETECTED',
+          detail: 'Response was blocked by Nexora Prompt Security Firewall.',
+        });
+        return;
+      }
+      if (firewallScan.alertTriggered) {
         console.warn('[security] prompt-firewall output alert', {
           boardId,
           userId,
           alertTriggered: firewallScan.alertTriggered,
-          canaryLeaked: firewallScan.canaryLeaked,
         });
       }
       const answerText = redactSecrets(firewallScan.redactedText);
@@ -642,9 +800,14 @@ export async function streamAgentChat(
         });
       }
 
-      // Emit `delta`, `done`, and `persisted` AFTER transaction commit & firewall verification
-      if (answerText) {
+      // Flush any remaining safe tail AFTER DB commit & firewall verification
+      if (streamedDeltaChars === 0 && answerText) {
         writeSse(response, 'delta', { text: answerText });
+      } else if (!failClosedFirewall) {
+        const remainingSafe = dlpStreamer.finalize();
+        if (remainingSafe) {
+          writeSse(response, 'delta', { text: remainingSafe });
+        }
       }
       writeSse(response, 'done', {
         ...safeDonePayload,

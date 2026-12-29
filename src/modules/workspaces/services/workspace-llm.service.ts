@@ -164,27 +164,35 @@ export async function upsertWorkspaceLlmConfig(
   if (existing) {
     const rotatingKey = Boolean(input.apiKey && input.apiKey.trim());
     const trimmedKey = rotatingKey ? input.apiKey!.trim() : null;
+    const nextFallbackProvider = input.fallbackProvider ?? null;
+    const fallbackProviderChanged = nextFallbackProvider !== existing.fallbackProvider;
     const trimmedFallbackKey =
-      input.fallbackApiKey === null
+      input.fallbackApiKey === null ||
+      nextFallbackProvider === null ||
+      (fallbackProviderChanged && !input.fallbackApiKey?.trim())
         ? null
         : typeof input.fallbackApiKey === 'string' && input.fallbackApiKey.trim()
           ? input.fallbackApiKey.trim()
           : undefined;
+    const rotatedFallbackKey = typeof trimmedFallbackKey === 'string';
+    const clearedFallbackKey =
+      trimmedFallbackKey === null && Boolean(existing.encryptedFallbackApiKey);
+    const shouldBumpVersion = Boolean(trimmedKey) || rotatedFallbackKey || clearedFallbackKey;
     const updated = await prisma.$transaction(async (tx) => {
       const row = await tx.workspaceLlmConfig.update({
         where: { workspaceId },
         data: {
           provider: input.provider,
-          fallbackProvider: input.fallbackProvider ?? null,
+          fallbackProvider: nextFallbackProvider,
           modelName: input.modelName?.trim() || null,
-          fallbackModelName: input.fallbackModelName?.trim() || null,
+          fallbackModelName: nextFallbackProvider ? input.fallbackModelName?.trim() || null : null,
           isEnabled: input.isEnabled ?? existing.isEnabled,
           updatedBy: actorUserId,
+          ...(shouldBumpVersion ? { keyVersion: { increment: 1 } } : {}),
           ...(trimmedKey
             ? {
                 encryptedApiKey: encryptSecret(trimmedKey),
                 keyLast4: extractLast4(trimmedKey),
-                keyVersion: { increment: 1 },
               }
             : {}),
           ...(trimmedFallbackKey === null
@@ -211,6 +219,8 @@ export async function upsertWorkspaceLlmConfig(
             fallbackProvider: row.fallbackProvider,
             keyVersion: row.keyVersion,
             rotatedKey: rotatingKey,
+            rotatedFallbackKey,
+            clearedFallbackKey,
             isEnabled: row.isEnabled,
           },
         },
@@ -331,10 +341,27 @@ export async function testWorkspaceLlmKey(
     where: { workspaceId },
   });
 
-  const provider =
-    options.provider ??
-    ((target === 'fallback' ? existing?.fallbackProvider : existing?.provider) as
-      LlmProvider | undefined);
+  const storedProviderForTarget = (
+    target === 'fallback' ? existing?.fallbackProvider : existing?.provider
+  ) as LlmProvider | undefined;
+  const testingStoredKey = !options.apiKey?.trim();
+
+  // Prevent cross-provider key exfiltration: never decrypt a stored key for provider A
+  // and send it to provider B's endpoint.
+  if (
+    testingStoredKey &&
+    options.provider &&
+    storedProviderForTarget &&
+    options.provider !== storedProviderForTarget
+  ) {
+    throw new AppError(
+      400,
+      'VALIDATION_ERROR',
+      `Requested provider "${options.provider}" does not match stored ${target} provider "${storedProviderForTarget}"`,
+    );
+  }
+
+  const provider = options.provider ?? storedProviderForTarget;
   if (!provider || !(provider in LLM_PROVIDER_TEST_ENDPOINTS)) {
     throw new AppError(400, 'VALIDATION_ERROR', 'Unsupported LLM provider');
   }
@@ -393,7 +420,8 @@ export async function testWorkspaceLlmKey(
 
   const latencyMs = Date.now() - startedAt;
 
-  if (existing) {
+  // Only update primary lastTestedAt/lastTestStatus when verifying the stored primary key
+  if (existing && target === 'primary' && testingStoredKey) {
     await prisma.workspaceLlmConfig.update({
       where: { workspaceId },
       data: {
