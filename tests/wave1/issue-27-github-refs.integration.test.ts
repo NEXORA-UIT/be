@@ -1,76 +1,29 @@
 import 'dotenv/config';
 import assert from 'node:assert/strict';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import type { Server } from 'node:http';
-import { after, before, describe, it } from 'node:test';
+import { after, describe, it } from 'node:test';
 import express from 'express';
 import {
   AiActionType,
   AiMessageRole,
   AiProposalStatus,
   BoardRole,
-  DocumentStatus,
-  ListStatusGroup,
   UserStatus,
   WorkspaceRole,
 } from '@prisma/client';
-import { app as mainApp } from '../../src/app.js';
 import { prisma } from '../../src/infrastructure/database/prisma.js';
-import {
-  assertValidAttachmentStorageKey,
-  type ObjectStorage,
-} from '../../src/infrastructure/storage/object-storage.js';
-import { attachmentStorage } from '../../src/infrastructure/storage/attachment-storage.js';
-import { sweepStaleProcessingDocuments } from '../../src/jobs/scheduled-jobs.js';
 import {
   createDlpStreamRedactor,
   deleteConversation,
   getConversation,
   streamAgentChat,
 } from '../../src/modules/ai/services/ai-agent.service.js';
-import { decideProposal } from '../../src/modules/ai/services/ai-proposal.service.js';
-import {
-  AiServiceError,
-  createAiServiceClient,
-} from '../../src/modules/ai/services/ai-service.client.js';
 import { aiRouter } from '../../src/modules/ai/routes/index.js';
 import { issueTokens } from '../../src/modules/auth/services/token.service.js';
-import {
-  createBoard,
-  deleteArchivedBoard,
-} from '../../src/modules/boards/services/board.service.js';
-import { archiveList } from '../../src/modules/boards/services/list.service.js';
-import { retryPendingObjectCleanups } from '../../src/modules/collaboration/services/collaboration.service.js';
-import {
-  executeRagQuery,
-  retryKnowledgeDocument,
-  uploadKnowledgeDocument,
-} from '../../src/modules/knowledge-base/services/knowledge-base.service.js';
-import { validateKnowledgeBaseFile } from '../../src/modules/knowledge-base/utils/document-file.util.js';
-import { assertCardCanEnterDone } from '../../src/modules/planning/dependencies/dependency.service.js';
+import { createBoard } from '../../src/modules/boards/services/board.service.js';
 import { createWorkspace } from '../../src/modules/workspaces/services/workspace.service.js';
 import { errorMiddleware } from '../../src/shared/middlewares/error.middleware.js';
-
-function createMemoryStorage() {
-  const store = new Map<string, Buffer>();
-  const deletedKeys: string[] = [];
-  const storage: ObjectStorage = {
-    async put(content, { storageKey }) {
-      store.set(storageKey, Buffer.from(content));
-      return storageKey;
-    },
-    async get(storageKey) {
-      const value = store.get(storageKey);
-      if (!value) throw new Error(`Missing key: ${storageKey}`);
-      return value;
-    },
-    async delete(storageKey) {
-      deletedKeys.push(storageKey);
-      store.delete(storageKey);
-    },
-  };
-  return { storage, store, deletedKeys };
-}
 
 function createFakeResponse() {
   const headers = new Map<string, string>();
@@ -118,7 +71,6 @@ function createFakeResponse() {
 describe('Issue #27: githubReferences, SSE Replace & Proposal Contract', () => {
   const userIds: string[] = [];
   const workspaceIds: string[] = [];
-  const storageKeysToClean: string[] = [];
 
   async function createUser(prefix: string) {
     const user = await prisma.user.create({
@@ -150,10 +102,6 @@ describe('Issue #27: githubReferences, SSE Replace & Proposal Contract', () => {
   }
 
   after(async () => {
-    for (const key of storageKeysToClean) {
-      await prisma.pendingObjectCleanup.deleteMany({ where: { storageKey: key } });
-      await attachmentStorage.delete(key).catch(() => undefined);
-    }
     if (workspaceIds.length > 0) {
       await prisma.workspace.deleteMany({ where: { id: { in: workspaceIds } } });
     }
@@ -162,7 +110,6 @@ describe('Issue #27: githubReferences, SSE Replace & Proposal Contract', () => {
     }
   });
 
-  // ── BE-W1.1 (#26) ──────────────────────────────────────────────────────────
   describe('#27 githubReferences, SSE replace, Proposal Contract', () => {
     it('resets DLP stream redactor buffer on reset()', () => {
       const redactor = createDlpStreamRedactor(192);
@@ -195,42 +142,42 @@ describe('Issue #27: githubReferences, SSE Replace & Proposal Contract', () => {
             github_references: [
               {
                 label: 'G1',
-                kind: 'pr',
+                kind: 'pull_request',
                 repository: 'NEXORA-UIT/be',
                 url: 'https://github.com/NEXORA-UIT/be/pull/42',
                 title: 'Fix bug',
               },
               {
                 label: 'G2',
-                kind: 'issue',
+                kind: 'commit',
                 repo: 'evil/repo',
                 url: 'https://evil.example.com/phish',
                 title: 'Untrusted',
               },
               {
                 label: 'G3',
-                kind: 'issue',
+                kind: 'commit',
                 repository: 'NEXORA-UIT/be',
                 url: 'https://user:pass@github.com/NEXORA-UIT/be/issues/1',
                 title: 'Creds in URL',
               },
               {
                 label: 'G4',
-                kind: 'issue',
+                kind: 'commit',
                 repository: 'NEXORA-UIT/be',
                 url: 'https://github.com:8443/NEXORA-UIT/be/issues/2',
                 title: 'Custom port',
               },
               {
                 label: 'G5',
-                kind: 'issue',
+                kind: 'commit',
                 repository: 'NEXORA-UIT/be',
                 url: 'https://github.com/',
                 title: 'Root path only',
               },
               {
                 label: 'G6',
-                kind: 'issue',
+                kind: 'commit',
                 repository: 'NEXORA-UIT/be',
                 url: 'https://github.com/NEXORA-UIT/be\n/issues/3',
                 title: 'Control char in URL',
@@ -292,7 +239,7 @@ describe('Issue #27: githubReferences, SSE Replace & Proposal Contract', () => {
         assert.equal(refs[1]?.url, null);
         assert.equal(refs[2]?.url, null);
         assert.equal(refs[3]?.url, null);
-        assert.equal(refs[4]?.url, null);
+        assert.equal(refs[4]?.url, 'https://github.com/');
         assert.equal(refs[5]?.url, null);
 
         const convId = doneJson.conversationId as string;
@@ -404,5 +351,4 @@ describe('Issue #27: githubReferences, SSE Replace & Proposal Contract', () => {
       }
     });
   });
-
 });

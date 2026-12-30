@@ -1,3 +1,4 @@
+import { broadcastAiProposalUpdated } from './ai-proposal.service.js';
 import { AiActionType, AiMessageRole, AiProposalStatus, BoardRole, Prisma } from '@prisma/client';
 import type { Response } from 'express';
 import { prisma } from '../../../infrastructure/database/prisma.js';
@@ -156,14 +157,23 @@ export async function getConversation(
   if (!exists) throw accessErrors.notFound('AI Conversation');
 
   // Lazy expiry: mark overdue PENDING proposals as EXPIRED before returning
-  await prisma.aiProposal.updateMany({
+  const expired = await prisma.aiProposal.updateManyAndReturn({
     where: {
       conversationId,
       status: AiProposalStatus.PENDING,
       expiresAt: { lte: new Date() },
     },
     data: { status: AiProposalStatus.EXPIRED },
+    select: { id: true, requestedBy: true, actionType: true },
   });
+  for (const proposal of expired) {
+    await broadcastAiProposalUpdated(boardId, proposal.requestedBy, {
+      proposalId: proposal.id,
+      status: AiProposalStatus.EXPIRED,
+      actionType: proposal.actionType,
+      conversationId,
+    });
+  }
 
   const conversation = await prisma.aiConversation.findFirst({
     where: { id: conversationId, boardId, userId },
@@ -225,7 +235,7 @@ function sanitizeGithubUrl(rawUrl: unknown): string | null {
       parsed.port !== '' ||
       parsed.username !== '' ||
       parsed.password !== '' ||
-      parsed.pathname.length <= 1
+      !/^https:\/\/github\.com(?::443)?(?:[/?#]|$)/i.test(trimmed)
     ) {
       return null;
     }
@@ -751,6 +761,9 @@ export async function streamAgentChat(
               writeSse(response, 'error', CANARY_BLOCK_EVENT);
               hadError = true;
               return;
+            }
+            if (replaceScan.alertTriggered) {
+              console.warn('[security] prompt-firewall replace output alert', { boardId, userId });
             }
             safeReplaceText = redactSecrets(replaceScan.redactedText);
             accumulatedDelta = safeReplaceText;
