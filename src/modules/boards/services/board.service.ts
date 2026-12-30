@@ -154,10 +154,29 @@ export async function getBoard(userId: string, boardId: string) {
 
 export async function updateBoard(userId: string, boardId: string, input: UpdateBoardDto) {
   return runBoardTransaction(async (transaction) => {
-    await requireBoardManagementInTransaction(transaction, userId, boardId);
+    const current = await requireBoardManagementInTransaction(transaction, userId, boardId);
+    const coverChanged = input.coverUrl !== undefined && input.coverUrl !== current.coverUrl;
+    const backgroundChanged =
+      input.backgroundUrl !== undefined && input.backgroundUrl !== current.backgroundUrl;
+    const obsoleteKeys = new Set(
+      [
+        coverChanged ? current.coverStorageKey : null,
+        backgroundChanged ? current.backgroundStorageKey : null,
+      ].filter((key): key is string => key !== null),
+    );
+    if (obsoleteKeys.size) {
+      await transaction.pendingObjectCleanup.createMany({
+        data: Array.from(obsoleteKeys, (storageKey) => ({ storageKey })),
+        skipDuplicates: true,
+      });
+    }
     const board = await transaction.board.update({
       where: { id: boardId },
-      data: input,
+      data: {
+        ...input,
+        ...(coverChanged ? { coverStorageKey: null } : {}),
+        ...(backgroundChanged ? { backgroundStorageKey: null } : {}),
+      },
       include: { memberships: { where: { role: BoardRole.PM }, select: { userId: true } } },
     });
     return toBoardResponse(board);
@@ -240,9 +259,9 @@ export async function deleteArchivedBoard(
         );
       }
     }
-    if (storageKeys.length > 0) {
+    if (mergedStorageKeys.length > 0) {
       await transaction.pendingObjectCleanup.createMany({
-        data: storageKeys.map((storageKey) => ({ storageKey })),
+        data: mergedStorageKeys.map((storageKey) => ({ storageKey })),
         skipDuplicates: true,
       });
     }

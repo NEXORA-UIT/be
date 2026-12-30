@@ -198,22 +198,18 @@ async function assertBoardMembers(
       },
     },
   });
-  const allowed = new Set(board?.memberships.map((m) => m.userId) ?? []);
-
-  if (board && allowed.size < uniqueIds.length) {
-    const missing = uniqueIds.filter((uid) => !allowed.has(uid));
-    const wsOwners = await tx.workspaceMembership.findMany({
-      where: {
-        workspaceId: board.workspaceId,
-        userId: { in: missing },
-        role: 'OWNER',
-        endedAt: null,
-      },
-      select: { userId: true },
-    });
-    for (const owner of wsOwners) allowed.add(owner.userId);
-  }
-
+  const boardMemberIds = new Set(board?.memberships.map((member) => member.userId) ?? []);
+  const workspaceMembers = board
+    ? await tx.workspaceMembership.findMany({
+        where: { workspaceId: board.workspaceId, userId: { in: uniqueIds }, endedAt: null },
+        select: { userId: true, role: true },
+      })
+    : [];
+  const allowed = new Set(
+    workspaceMembers
+      .filter(({ role, userId }) => role === 'OWNER' || boardMemberIds.has(userId))
+      .map(({ userId }) => userId),
+  );
   const invalid = uniqueIds.filter((uid) => !allowed.has(uid));
   if (invalid.length > 0) {
     throw new AppError(

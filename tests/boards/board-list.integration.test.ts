@@ -70,6 +70,47 @@ describe('Board and List REST flows', () => {
     return response.body.data as { id: string; pmId: string };
   }
 
+  it('queues uploaded board media when a URL changes or the board is deleted', async () => {
+    const owner = await createActor('media-owner');
+    const workspace = await createWorkspaceFor(owner.user.id);
+    const board = await createBoard(owner, workspace.id);
+    const path = `/boards/${board.id}`;
+    const upload = async (kind: 'cover' | 'background', bytes: Uint8Array<ArrayBuffer>) => {
+      const form = new FormData();
+      form.set('file', new Blob([bytes], { type: 'image/png' }), 'board.png');
+      return fetch(`${baseUrl}${path}/${kind}`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${owner.accessToken}` },
+        body: form,
+      });
+    };
+    const png = Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a);
+    const cover = await upload('cover', png);
+    const background = await upload('background', png);
+    assert.equal(cover.status, 200);
+    assert.equal(background.status, 200);
+    const { coverStorageKey, coverUrl, backgroundStorageKey } =
+      await prisma.board.findUniqueOrThrow({ where: { id: board.id } });
+    assert.ok(coverStorageKey && coverUrl && backgroundStorageKey);
+
+    assert.equal((await upload('cover', new Uint8Array(10 * 1024 * 1024 + 1))).status, 413);
+    assert.equal((await call(path, 'PATCH', owner.accessToken, { coverUrl: null })).status, 200);
+    assert.equal(
+      (await call(`${path}/cover/${coverStorageKey}`, 'GET', owner.accessToken)).status,
+      404,
+    );
+    assert.ok(
+      await prisma.pendingObjectCleanup.findUnique({ where: { storageKey: coverStorageKey } }),
+    );
+
+    assert.equal((await call(`${path}/archive`, 'PATCH', owner.accessToken)).status, 200);
+    const { name } = await prisma.board.findUniqueOrThrow({ where: { id: board.id } });
+    await deleteArchivedBoard(owner.user.id, board.id, name);
+    assert.ok(
+      await prisma.pendingObjectCleanup.findUnique({ where: { storageKey: backgroundStorageKey } }),
+    );
+  });
+
   it('creates a board with its owner as default PM and three status lists atomically', async () => {
     const owner = await createActor('owner');
     const workspace = await createWorkspaceFor(owner.user.id);

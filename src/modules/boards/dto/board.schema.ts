@@ -14,7 +14,12 @@ function isSafeBoardMediaUrl(value: string): boolean {
   const trimmed = value.trim();
   if (!trimmed || /\s/.test(trimmed)) return false;
   if (trimmed.startsWith('/api/v1/boards/')) {
-    return !trimmed.includes('..') && !trimmed.includes('\\');
+    try {
+      const decoded = decodeURIComponent(trimmed);
+      return !decoded.includes('..') && !decoded.includes('\\');
+    } catch {
+      return false;
+    }
   }
   try {
     const parsed = new URL(trimmed);

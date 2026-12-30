@@ -1,6 +1,7 @@
 import { Router, type Request } from 'express';
 import multer from 'multer';
 import { z } from 'zod';
+import { requireBoardWriteAccess } from '../../../shared/authorization/access.service.js';
 import { AppError } from '../../../shared/errors/app.error.js';
 import { requireAuth } from '../../auth/middlewares/require-auth.middleware.js';
 import { validateBody } from '../../../shared/middlewares/validate-body.middleware.js';
@@ -204,6 +205,10 @@ function registerBoardMediaRoutes(kind: BoardMediaKind) {
   boardsRouter.post(
     `/boards/:boardId/${kind}`,
     requireAuth,
+    async (request, _response, next) => {
+      await requireBoardWriteAccess(request.auth.userId, paramUuid(request, 'boardId'));
+      next();
+    },
     boardMediaUpload.single('file'),
     async (request, response, next) => {
       try {

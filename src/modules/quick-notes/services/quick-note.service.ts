@@ -33,12 +33,12 @@ export async function deleteUserQuickNote(userId: string, id: string) {
 }
 
 function deriveCardTitleFromNote(content: string): string {
-  const firstLine = content.split(/\r?\n/, 1)[0]?.trim() ?? '';
+  const firstLine = content.split(/\r?\n/).find((line) => line.trim())?.trim() ?? '';
   const stripped = firstLine
     .replace(/^(?:>\s*)+/, '')
     .replace(/^#{1,6}\s+/, '')
     .replace(/^[-*+]\s+\[[ xX]\]\s+/, '')
-    .replace(/^[-*+]\s+/, '')
+    .replace(/^(?:[-*+]|\d+[.)])\s+/, '')
     .trim();
   return stripped.slice(0, 255) || 'Quick note';
 }
