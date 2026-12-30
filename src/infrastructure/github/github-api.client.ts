@@ -154,17 +154,19 @@ export function createGitHubApi(fetchImpl: typeof fetch = fetch): GitHubApi {
       }));
     },
     async getPullRequestDiff(token, fullName, pullNumber) {
-      const metaRes = await call(token, `/repos/${fullName}/pulls/${pullNumber}`);
-      const meta = (await metaRes.json()) as {
-        number: number;
-        title: string;
-        html_url: string;
-        state: string;
-        merged_at: string | null;
-      };
-      let diffResponse: Response;
-      try {
-        diffResponse = await fetchImpl(`${GITHUB_API}/repos/${fullName}/pulls/${pullNumber}`, {
+      const path = `/repos/${fullName}/pulls/${pullNumber}`;
+      const [meta, diffResponse] = await Promise.all([
+        call(token, path).then(
+          (response) =>
+            response.json() as Promise<{
+              number: number;
+              title: string;
+              html_url: string;
+              state: string;
+              merged_at: string | null;
+            }>,
+        ),
+        fetchImpl(`${GITHUB_API}${path}`, {
           headers: {
             Accept: 'application/vnd.github.diff',
             Authorization: `Bearer ${token}`,
@@ -172,10 +174,10 @@ export function createGitHubApi(fetchImpl: typeof fetch = fetch): GitHubApi {
             'User-Agent': 'nexora-backend',
           },
           signal: AbortSignal.timeout(15_000),
-        });
-      } catch {
-        throw new AppError(504, 'GITHUB_UNAVAILABLE', 'Unable to reach GitHub API');
-      }
+        }).catch(() => {
+          throw new AppError(504, 'GITHUB_UNAVAILABLE', 'Unable to reach GitHub API');
+        }),
+      ]);
       if (!diffResponse.ok) throw mapGitHubFailure(diffResponse.status);
       const reader = diffResponse.body?.getReader();
       const decoder = new TextDecoder();

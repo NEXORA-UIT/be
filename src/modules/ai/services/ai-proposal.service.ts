@@ -117,15 +117,25 @@ const linkDependenciesPayloadSchema = z
     message: 'Either { cardId, dependsOnCardIds } or { links } is required',
   });
 
-const updateCardPayloadSchema = z.object({
-  cardId: uuid,
-  title: z.string().trim().min(1).max(200).optional(),
-  description: z.string().max(20_000).nullable().optional(),
-  priority: prioritySchema,
-  labelIds: z.array(uuid).max(50).optional(),
-  toggleTaskIds: z.array(uuid).max(50).optional(),
-  expectedUpdatedAt: z.string().datetime({ offset: true }).optional(),
-});
+const updateCardPayloadSchema = z
+  .object({
+    cardId: uuid,
+    title: z.string().trim().min(1).max(200).optional(),
+    description: z.string().max(20_000).nullable().optional(),
+    priority: prioritySchema,
+    labelIds: z.array(uuid).max(50).optional(),
+    toggleTaskIds: z.array(uuid).min(1).max(50).optional(),
+    expectedUpdatedAt: z.string().datetime({ offset: true }).optional(),
+  })
+  .refine(
+    (data) =>
+      data.title !== undefined ||
+      data.description !== undefined ||
+      data.priority !== undefined ||
+      data.labelIds !== undefined ||
+      data.toggleTaskIds !== undefined,
+    { message: 'UPDATE_CARD requires at least one change' },
+  );
 
 const addCardCommentPayloadSchema = z.object({
   cardId: uuid,
@@ -604,6 +614,17 @@ export async function decideProposal(
       );
     }
 
+    if (
+      existing.actionType === AiActionType.UPDATE_CARD ||
+      existing.actionType === AiActionType.ARCHIVE_CARD
+    ) {
+      const target = validated as z.infer<typeof archiveCardPayloadSchema>;
+      const expected =
+        target.expectedUpdatedAt ?? snapshots.find((s) => s.cardId === target.cardId)?.updatedAt;
+      if (!expected) throw new AppError(409, 'OCC_CONFLICT', 'A card version is required');
+      // Serialize decisions on the same version before reading or toggling any tasks.
+      await tx.$queryRaw`SELECT id FROM "Card" WHERE id = ${target.cardId}::uuid AND "boardId" = ${boardId}::uuid FOR UPDATE`;
+    }
     await verifyMultiCardOcc(tx, boardId, snapshots);
 
     let executionResult: Record<string, unknown> = {};
@@ -936,6 +957,15 @@ export async function decideProposal(
             updatedAt: true,
           },
         });
+        await tx.activityLog.create({
+          data: {
+            boardId,
+            cardId: card.id,
+            actorId: userId,
+            action: 'CARD_UPDATED',
+            details: { proposalId: existing.id },
+          },
+        });
         logCardId = card.id;
         executionResult = {
           card: updatedCard,
@@ -989,7 +1019,7 @@ export async function decideProposal(
         const data = validated as z.infer<typeof createQuickNotePayloadSchema>;
         const note = await tx.quickNote.create({
           data: {
-            userId,
+            userId: existing.requestedBy,
             content: data.content,
           },
           select: { id: true, userId: true, content: true, createdAt: true, updatedAt: true },

@@ -28,7 +28,10 @@ const SECRET_PATTERNS: RegExp[] = [
     'gi',
   ),
   // Truncated / unclosed PEM private key block reaching EOF
-  new RegExp(String.raw`-----BEGIN${PEM_LABEL_SEPARATOR}${PEM_HEADER_PATTERN}PRIVATE KEY(?: BLOCK)?-----[\s\S]*$`, 'gi'),
+  new RegExp(
+    String.raw`-----BEGIN${PEM_LABEL_SEPARATOR}${PEM_HEADER_PATTERN}PRIVATE KEY(?: BLOCK)?-----[\s\S]*$`,
+    'gi',
+  ),
   // JWT tokens (including trailing base64 '=' padding)
   new RegExp(
     String.raw`${TOKEN_BOUNDARY}ey[JI][A-Za-z0-9_-]+\.ey[JI][A-Za-z0-9_-]+\.[A-Za-z0-9_-]+=*`,
@@ -45,7 +48,12 @@ const SECRET_PATTERNS: RegExp[] = [
 ];
 
 export function redactSecrets(input: string): string {
-  let output = input;
+  let output = input
+    .replace(/\bAuthorization:[ \t]*Bearer[ \t]+[^\s"']+/gi, 'Authorization: Bearer [REDACTED]')
+    .replace(
+      /^([+ -]?[ \t]*(?:export[ \t]+)?(?:[\w]+_)?PASSWORD[ \t]*=)[^\r\n]*/gim,
+      '$1[REDACTED]',
+    );
   const canaryToken = process.env.NEXORA_CANARY_TOKEN?.trim();
   if (canaryToken) {
     output = output.split(canaryToken).join('[REDACTED]');

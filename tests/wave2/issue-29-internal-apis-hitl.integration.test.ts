@@ -402,7 +402,9 @@ describe('Issue #29: Internal APIs & 4 HITL Write Proposal Handlers', () => {
       );
       assert.equal(ok.status, 200);
       assert.equal(ok.headers.get('x-content-type-options'), 'nosniff');
-      assert.ok(ok.headers.get('content-disposition')?.includes(encodeURIComponent('Tài liệu.txt')));
+      assert.ok(
+        ok.headers.get('content-disposition')?.includes(encodeURIComponent('Tài liệu.txt')),
+      );
       assert.equal(await ok.text(), 'hello wave 2 attachment');
 
       const tooLarge = await fetch(
@@ -544,6 +546,28 @@ describe('Issue #29: Internal APIs & 4 HITL Write Proposal Handlers', () => {
       const updatedTask = await prisma.task.findUniqueOrThrow({ where: { id: taskA1Id } });
       assert.equal(updatedTask.isCompleted, true);
 
+      assert.ok(await prisma.activityLog.findFirst({
+        where: { cardId: cardA1Id, action: 'CARD_UPDATED', actorId: pmUser.id },
+      }));
+      for (const expectedUpdatedAt of [undefined, cardBefore.updatedAt.toISOString()]) {
+        const duplicate = await prisma.aiProposal.create({
+          data: {
+            boardId: boardAId,
+            requestedBy: pmUser.id,
+            actionType: AiActionType.UPDATE_CARD,
+            status: AiProposalStatus.PENDING,
+            summary: 'Repeat task toggle',
+            payloadJson: { cardId: cardA1Id, toggleTaskIds: [taskA1Id], expectedUpdatedAt },
+            expiresAt: new Date(Date.now() + 60_000),
+          },
+        });
+        await assert.rejects(
+          decideProposal(pmUser.id, boardAId, duplicate.id, { decision: 'APPROVE' }),
+          { code: 'OCC_CONFLICT' },
+        );
+      }
+      assert.equal((await prisma.task.findUniqueOrThrow({ where: { id: taskA1Id } })).isCompleted, true);
+
       // ADD_CARD_COMMENT
       const commentProposal = await prisma.aiProposal.create({
         data: {
@@ -569,7 +593,7 @@ describe('Issue #29: Internal APIs & 4 HITL Write Proposal Handlers', () => {
       const noteProposal = await prisma.aiProposal.create({
         data: {
           boardId: boardAId,
-          requestedBy: pmUser.id,
+          requestedBy: memberUser.id,
           actionType: AiActionType.CREATE_QUICK_NOTE,
           status: AiProposalStatus.PENDING,
           summary: 'Save quick note',
@@ -580,7 +604,7 @@ describe('Issue #29: Internal APIs & 4 HITL Write Proposal Handlers', () => {
       const noteOut = await decideProposal(pmUser.id, boardAId, noteProposal.id, {
         decision: 'APPROVE',
       });
-      assert.equal((noteOut.result as any).quickNote.userId, pmUser.id);
+      assert.equal((noteOut.result as any).quickNote.userId, memberUser.id);
 
       // ARCHIVE_CARD
       const archiveProposal = await prisma.aiProposal.create({
@@ -590,7 +614,12 @@ describe('Issue #29: Internal APIs & 4 HITL Write Proposal Handlers', () => {
           actionType: AiActionType.ARCHIVE_CARD,
           status: AiProposalStatus.PENDING,
           summary: 'Archive dependency card',
-          payloadJson: { cardId: cardA2Id },
+          payloadJson: {
+            cardId: cardA2Id,
+            expectedUpdatedAt: (
+              await prisma.card.findUniqueOrThrow({ where: { id: cardA2Id } })
+            ).updatedAt.toISOString(),
+          },
           expiresAt: new Date(Date.now() + 60_000),
         },
       });
@@ -599,5 +628,4 @@ describe('Issue #29: Internal APIs & 4 HITL Write Proposal Handlers', () => {
       assert.ok(archived.archivedAt !== null);
     });
   });
-
 });
