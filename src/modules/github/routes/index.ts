@@ -204,7 +204,7 @@ githubInternalRouter.get(
 githubInternalRouter.get(
   '/boards/:boardId/github/pulls/:pullNumber/diff',
   wrap(async (request, response) => {
-    const pullParsed = z.coerce.number().int().min(1).safeParse(request.params.pullNumber);
+    const pullParsed = z.coerce.number().int().min(1).max(2_147_483_647).safeParse(request.params.pullNumber);
     if (!pullParsed.success) {
       throw new AppError(400, 'VALIDATION_ERROR', 'Invalid pullNumber');
     }

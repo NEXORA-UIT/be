@@ -177,7 +177,27 @@ export function createGitHubApi(fetchImpl: typeof fetch = fetch): GitHubApi {
         throw new AppError(504, 'GITHUB_UNAVAILABLE', 'Unable to reach GitHub API');
       }
       if (!diffResponse.ok) throw mapGitHubFailure(diffResponse.status);
-      const diff = await diffResponse.text();
+      const reader = diffResponse.body?.getReader();
+      const decoder = new TextDecoder();
+      let remaining = 512 * 1024;
+      let diff = '';
+      if (reader) {
+        try {
+          while (remaining > 0) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            const chunk = value.subarray(0, remaining);
+            remaining -= chunk.byteLength;
+            diff += decoder.decode(chunk, { stream: true });
+          }
+          if (remaining === 0) await reader.cancel().catch(() => undefined);
+          diff += decoder.decode();
+        } catch {
+          throw new AppError(504, 'GITHUB_UNAVAILABLE', 'Unable to read GitHub pull request diff');
+        } finally {
+          reader.releaseLock();
+        }
+      }
       return {
         number: meta.number,
         title: meta.title,

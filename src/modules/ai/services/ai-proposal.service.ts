@@ -124,7 +124,7 @@ const updateCardPayloadSchema = z.object({
   priority: prioritySchema,
   labelIds: z.array(uuid).max(50).optional(),
   toggleTaskIds: z.array(uuid).max(50).optional(),
-  expectedUpdatedAt: z.string().datetime().optional(),
+  expectedUpdatedAt: z.string().datetime({ offset: true }).optional(),
 });
 
 const addCardCommentPayloadSchema = z.object({
@@ -138,7 +138,7 @@ const createQuickNotePayloadSchema = z.object({
 
 const archiveCardPayloadSchema = z.object({
   cardId: uuid,
-  expectedUpdatedAt: z.string().datetime().optional(),
+  expectedUpdatedAt: z.string().datetime({ offset: true }).optional(),
 });
 
 export const decideProposalSchema = z.object({
@@ -863,7 +863,7 @@ export async function decideProposal(
       case AiActionType.UPDATE_CARD: {
         const data = validated as z.infer<typeof updateCardPayloadSchema>;
         const card = await tx.card.findFirst({
-          where: { id: data.cardId, boardId, deletedAt: null },
+          where: { id: data.cardId, boardId, deletedAt: null, archivedAt: null },
           select: { id: true, cardKey: true, title: true, updatedAt: true },
         });
         if (!card) throw accessErrors.notFound('Card');
@@ -947,7 +947,7 @@ export async function decideProposal(
       case AiActionType.ADD_CARD_COMMENT: {
         const data = validated as z.infer<typeof addCardCommentPayloadSchema>;
         const card = await tx.card.findFirst({
-          where: { id: data.cardId, boardId, deletedAt: null },
+          where: { id: data.cardId, boardId, deletedAt: null, archivedAt: null },
           select: { id: true, cardKey: true, updatedAt: true },
         });
         if (!card) throw accessErrors.notFound('Card');
@@ -1000,7 +1000,7 @@ export async function decideProposal(
       case AiActionType.ARCHIVE_CARD: {
         const data = validated as z.infer<typeof archiveCardPayloadSchema>;
         const card = await tx.card.findFirst({
-          where: { id: data.cardId, boardId, deletedAt: null },
+          where: { id: data.cardId, boardId, deletedAt: null, archivedAt: null },
           select: { id: true, cardKey: true, updatedAt: true, archivedAt: true },
         });
         if (!card) throw accessErrors.notFound('Card');

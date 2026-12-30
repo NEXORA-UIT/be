@@ -253,7 +253,7 @@ describe('Issue #29: Internal APIs & 4 HITL Write Proposal Handlers', () => {
         data: {
           cardId: cardA1Id,
           userId: pmUser.id,
-          fileName: 'spec.txt',
+          fileName: 'Tài liệu.txt',
           fileUrl: `/api/v1/attachments/${storageKey}`,
           fileSize: 23,
           mimeType: 'text/plain',
@@ -262,6 +262,13 @@ describe('Issue #29: Internal APIs & 4 HITL Write Proposal Handlers', () => {
       })
     ).id;
 
+    const largeKey = randomUUID();
+    createdStorageKeys.push(largeKey);
+    await attachmentStorage.put(Buffer.alloc(15 * 1024 * 1024 + 1), {
+      storageKey: largeKey,
+      contentType: 'application/octet-stream',
+      fileName: 'huge.bin',
+    });
     largeAttachmentAId = (
       await prisma.attachment.create({
         data: {
@@ -269,9 +276,9 @@ describe('Issue #29: Internal APIs & 4 HITL Write Proposal Handlers', () => {
           userId: pmUser.id,
           fileName: 'huge.bin',
           fileUrl: '/api/v1/attachments/huge',
-          fileSize: 16 * 1024 * 1024,
+          fileSize: 0, // Stale metadata must not bypass the storage read limit.
           mimeType: 'application/octet-stream',
-          storageKey: randomUUID(),
+          storageKey: largeKey,
         },
       })
     ).id;
@@ -395,6 +402,7 @@ describe('Issue #29: Internal APIs & 4 HITL Write Proposal Handlers', () => {
       );
       assert.equal(ok.status, 200);
       assert.equal(ok.headers.get('x-content-type-options'), 'nosniff');
+      assert.ok(ok.headers.get('content-disposition')?.includes(encodeURIComponent('Tài liệu.txt')));
       assert.equal(await ok.text(), 'hello wave 2 attachment');
 
       const tooLarge = await fetch(

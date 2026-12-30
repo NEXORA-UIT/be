@@ -1,3 +1,4 @@
+import type { Readable } from 'node:stream';
 import {
   DeleteObjectCommand,
   GetObjectCommand,
@@ -6,6 +7,8 @@ import {
 } from '@aws-sdk/client-s3';
 import {
   assertValidAttachmentStorageKey,
+  ObjectStorageSizeLimitError,
+  readObjectStream,
   type ObjectStorage,
   type ObjectStoragePutOptions,
 } from './object-storage.js';
@@ -82,12 +85,22 @@ export class R2ObjectStorage implements ObjectStorage {
     return storageKey;
   }
 
-  async get(storageKey: string): Promise<Buffer> {
+  async get(storageKey: string, maxBytes?: number): Promise<Buffer> {
     assertValidAttachmentStorageKey(storageKey);
     const response = (await this.client.send(
       new GetObjectCommand({ Bucket: this.configuration.bucket, Key: storageKey }),
-    )) as { Body?: { transformToByteArray(): Promise<Uint8Array> } | null };
+    )) as {
+      Body?: (Readable & { transformToByteArray(): Promise<Uint8Array> }) | null;
+      ContentLength?: number;
+    };
     if (!response.Body) throw new Error('R2 object response did not include a body');
+    if (maxBytes !== undefined) {
+      if (response.ContentLength !== undefined && response.ContentLength > maxBytes) {
+        response.Body.destroy();
+        throw new ObjectStorageSizeLimitError();
+      }
+      return readObjectStream(response.Body, maxBytes);
+    }
     return Buffer.from(await response.Body.transformToByteArray());
   }
 

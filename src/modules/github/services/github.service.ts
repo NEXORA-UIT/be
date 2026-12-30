@@ -695,7 +695,7 @@ export async function internalPullDiff(
     board_id: boardId,
     repo: connection.repoFullName,
     pull_number: pr.number,
-    title: pr.title,
+    title: redactSecrets(pr.title),
     state: pr.state.toLowerCase(),
     url: pr.url,
     diff_text: truncated ? redacted.slice(0, MAX_PR_DIFF_CHARS) : redacted,

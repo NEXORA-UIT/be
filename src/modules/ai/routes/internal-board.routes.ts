@@ -3,6 +3,8 @@ import { CardPriority, GitActivityType, ListStatusGroup } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '../../../infrastructure/database/prisma.js';
 import { attachmentStorage } from '../../../infrastructure/storage/attachment-storage.js';
+import { ObjectStorageSizeLimitError } from '../../../infrastructure/storage/object-storage.js';
+import { buildContentDisposition } from '../../knowledge-base/utils/document-file.util.js';
 import { accessErrors } from '../../../shared/authorization/access.errors.js';
 import { AppError } from '../../../shared/errors/app.error.js';
 import { requireInternalServiceKey } from '../../github/routes/index.js';
@@ -21,7 +23,7 @@ function parseIsoDateBound(raw: unknown, endOfDay: boolean): Date | null {
   if (DATE_ONLY_RE.test(trimmed)) {
     const suffix = endOfDay ? 'T23:59:59.999Z' : 'T00:00:00.000Z';
     const d = new Date(`${trimmed}${suffix}`);
-    return Number.isNaN(d.getTime()) ? null : d;
+    return Number.isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== trimmed ? null : d;
   }
   const d = new Date(trimmed);
   return Number.isNaN(d.getTime()) ? null : d;
@@ -171,10 +173,7 @@ async function handleCardsSearch(request: Request, response: Response) {
   if (dueTo) dueDateFilter.lte = dueTo;
   if (isOverdueRaw === 'true') {
     dueDateFilter.lt = dueDateFilter.lt && dueDateFilter.lt < now ? dueDateFilter.lt : now;
-    where.list = {
-      ...(where.list as object | undefined),
-      statusGroup: { not: ListStatusGroup.DONE },
-    };
+    andClauses.push({ list: { statusGroup: { not: ListStatusGroup.DONE } } });
   } else if (isOverdueRaw === 'false') {
     andClauses.push({
       OR: [
@@ -569,17 +568,16 @@ aiInternalBoardRouter.get(
 
     let content: Buffer;
     try {
-      content = await attachmentStorage.get(attachment.storageKey);
-    } catch {
+      content = await attachmentStorage.get(attachment.storageKey, MAX_INTERNAL_ATTACHMENT_BYTES);
+    } catch (error) {
+      if (error instanceof ObjectStorageSizeLimitError) {
+        throw new AppError(413, 'PAYLOAD_TOO_LARGE', 'Attachment exceeds 15 MB internal read limit');
+      }
       throw accessErrors.notFound('Attachment content');
     }
-    if (content.byteLength > MAX_INTERNAL_ATTACHMENT_BYTES) {
-      throw new AppError(413, 'PAYLOAD_TOO_LARGE', 'Attachment exceeds 15 MB internal read limit');
-    }
 
-    const safeFileName = attachment.fileName.replace(/[\r\n"]/g, '_');
     response.setHeader('Content-Type', attachment.mimeType || 'application/octet-stream');
-    response.setHeader('Content-Disposition', `attachment; filename="${safeFileName}"`);
+    response.setHeader('Content-Disposition', buildContentDisposition(attachment.fileName));
     response.setHeader('X-Content-Type-Options', 'nosniff');
     response.setHeader('Content-Length', String(content.byteLength));
     response.status(200).send(content);
