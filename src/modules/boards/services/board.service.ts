@@ -230,14 +230,26 @@ export async function deleteArchivedBoard(
       throw new AppError(400, ERROR_CODE.validation, 'Tên xác nhận phải khớp chính xác với Board');
     }
 
-    const attachments = await transaction.attachment.findMany({
-      where: { card: { boardId } },
-      select: { storageKey: true },
-    });
-    const storageKeys = attachments.flatMap((attachment) =>
+    const [attachments, knowledgeDocuments] = await Promise.all([
+      transaction.attachment.findMany({
+        where: { card: { boardId } },
+        select: { storageKey: true },
+      }),
+      transaction.knowledgeDocument.findMany({
+        where: { boardId },
+        select: { storageKey: true },
+      }),
+    ]);
+    const attachmentStorageKeys = attachments.flatMap((attachment) =>
       attachment.storageKey ? [attachment.storageKey] : [],
     );
-    if (storageKeys.length !== attachments.length) {
+    const documentStorageKeys = knowledgeDocuments.flatMap((doc) =>
+      doc.storageKey ? [doc.storageKey] : [],
+    );
+    if (
+      attachmentStorageKeys.length !== attachments.length ||
+      documentStorageKeys.length !== knowledgeDocuments.length
+    ) {
       throw new AppError(
         503,
         'ATTACHMENT_CLEANUP_FAILED',
@@ -247,7 +259,7 @@ export async function deleteArchivedBoard(
     const boardMediaStorageKeys = [board.coverStorageKey, board.backgroundStorageKey].filter(
       (key): key is string => Boolean(key),
     );
-    const mergedStorageKeys = [...new Set([...storageKeys, ...boardMediaStorageKeys])];
+    const mergedStorageKeys = [...new Set([...attachmentStorageKeys, ...documentStorageKeys, ...boardMediaStorageKeys])];
     for (const storageKey of mergedStorageKeys) {
       try {
         assertValidAttachmentStorageKey(storageKey);

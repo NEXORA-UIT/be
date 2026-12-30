@@ -147,6 +147,7 @@ export async function scanOutputWithFirewall(
   text: string,
   fetchImpl: typeof fetch = fetch,
   context?: { userId?: string; workspaceId?: string; boardId?: string },
+  signal: AbortSignal = AbortSignal.timeout(3_000),
 ): Promise<FirewallOutputScanResult> {
   const fallback: FirewallOutputScanResult = {
     redactedText: text,
@@ -165,7 +166,7 @@ export async function scanOutputWithFirewall(
       method: 'POST',
       headers: buildFirewallHeaders(),
       body: JSON.stringify({ text }),
-      signal: AbortSignal.timeout(3_000),
+      signal,
     });
   } catch {
     if (failClosed) {
@@ -212,8 +213,8 @@ export async function scanOutputWithFirewall(
       boardId: context?.boardId,
       incidentType: 'CANARY_LEAK',
       severity: 'CRITICAL',
-      actionTaken: 'REDACTED',
-      summary: 'Canary token leak detected in AI output and redacted',
+      actionTaken: 'BLOCKED',
+      summary: 'Canary token leak detected in AI output and blocked',
     });
   } else if (alertTriggered) {
     void recordSecurityIncident({

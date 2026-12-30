@@ -2,10 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, open, rename, rm } from 'node:fs/promises';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 
-const ATTACHMENT_STORAGE_KEY_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const WORKSPACE_ATTACHMENT_STORAGE_KEY_PATTERN =
-  /^workspaces\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/boards\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/(?!\.{1,2}$)(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+$/i;
+const UUID_SEGMENT = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+const ATTACHMENT_STORAGE_KEY_PATTERN = new RegExp(`^${UUID_SEGMENT}$`, 'i');
+const WORKSPACE_ATTACHMENT_STORAGE_KEY_PATTERN = new RegExp(
+  `^workspaces/${UUID_SEGMENT}/boards/${UUID_SEGMENT}/${UUID_SEGMENT}/(?!\\.{1,2}$)(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+$`,
+  'i',
+);
 
 export interface ObjectStoragePutOptions {
   storageKey: string;
@@ -23,9 +25,25 @@ export function assertValidAttachmentStorageKey(storageKey: string): void {
   }
 }
 
+export class ObjectStorageSizeLimitError extends Error {}
+
+export async function readObjectStream(
+  stream: AsyncIterable<Uint8Array>,
+  maxBytes: number,
+): Promise<Buffer> {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of stream) {
+    size += chunk.byteLength;
+    if (size > maxBytes) throw new ObjectStorageSizeLimitError();
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks, size);
+}
+
 export interface ObjectStorage {
   put(content: Uint8Array, options: ObjectStoragePutOptions): Promise<string>;
-  get(storageKey: string): Promise<Buffer>;
+  get(storageKey: string, maxBytes?: number): Promise<Buffer>;
   delete(storageKey: string): Promise<void>;
 }
 
@@ -67,9 +85,13 @@ export class FileSystemObjectStorage implements ObjectStorage {
     return storageKey;
   }
 
-  async get(storageKey: string): Promise<Buffer> {
+  async get(storageKey: string, maxBytes?: number): Promise<Buffer> {
     const file = await open(this.pathFor(storageKey), 'r');
     try {
+      if (maxBytes !== undefined) {
+        if ((await file.stat()).size > maxBytes) throw new ObjectStorageSizeLimitError();
+        return await readObjectStream(file.createReadStream({ autoClose: false }), maxBytes);
+      }
       return await file.readFile();
     } finally {
       await file.close();

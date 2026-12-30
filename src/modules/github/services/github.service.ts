@@ -1,3 +1,4 @@
+import { runBoardTransaction } from '../../boards/services/board-transaction.service.js';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   GitActivityType,
@@ -20,18 +21,34 @@ import {
 import { accessErrors } from '../../../shared/authorization/access.errors.js';
 import { AppError } from '../../../shared/errors/app.error.js';
 import { decryptSecret, encryptSecret } from '../../../shared/utils/crypto.util.js';
+import { redactSecrets } from '../../knowledge-base/utils/secret-redaction.util.js';
 
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const CARD_KEY_PATTERN = /\b[A-Z][A-Z0-9]*-\d+\b/g;
+const MAX_PR_DIFF_CHARS = 24_000;
 
 export function webhookPublicUrl(env: NodeJS.ProcessEnv = process.env): string | null {
-  const base = env.GITHUB_WEBHOOK_PUBLIC_URL?.trim().replace(/\/+$/, '');
+  const base = env.GITHUB_WEBHOOK_PUBLIC_URL?.trim();
   if (!base) return null;
   try {
     const url = new URL(base);
     if (url.protocol !== 'https:') return null;
     if (['localhost', '127.0.0.1', '::1', '[::1]'].includes(url.hostname)) return null;
-    return `${base}/api/v1/github/webhooks`;
+    return `${url.origin}/api/v1/github/webhooks`;
+  } catch {
+    return null;
+  }
+}
+
+export function webhookDisplayUrl(env: NodeJS.ProcessEnv = process.env): string | null {
+  const publicUrl = webhookPublicUrl(env);
+  if (publicUrl) return publicUrl;
+  const fallbackBase = env.API_PUBLIC_URL?.trim();
+  if (!fallbackBase) return null;
+  try {
+    const url = new URL(fallbackBase);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    return `${url.origin}/api/v1/github/webhooks`;
   } catch {
     return null;
   }
@@ -58,7 +75,9 @@ export function extractCardKeys(...texts: Array<string | null | undefined>): str
   return [...found];
 }
 
-export function serializeConnection(connection: GitHubConnection & { hasOAuth?: boolean }) {
+export function serializeConnection(
+  connection: GitHubConnection & { hasOAuth?: boolean },
+) {
   return {
     id: connection.id,
     boardId: connection.boardId,
@@ -66,7 +85,7 @@ export function serializeConnection(connection: GitHubConnection & { hasOAuth?: 
     repoName: connection.repoName,
     repoFullName: connection.repoFullName,
     defaultBranch: connection.defaultBranch,
-    webhookUrl: webhookPublicUrl(),
+    webhookUrl: webhookDisplayUrl(),
     webhookStatus: connection.webhookStatus,
     authMode: connection.accessTokenEncrypted ? 'PAT' : 'OAUTH',
     hasToken: Boolean(connection.accessTokenEncrypted) || Boolean(connection.hasOAuth),
@@ -148,8 +167,8 @@ async function upsertActivity(connection: GitHubConnection, input: ActivityInput
   const cards = await boardCardsByKey(connection.boardId, extractCardKeys(input.text));
   const targets: Array<{ id: string | null }> = cards.length ? cards : [{ id: null }];
   const saved: Array<{ activity: CardGitActivity; cardId: string | null }> = [];
-  for (const [index, card] of targets.entries()) {
-    const externalId = index === 0 ? input.externalId : `${input.externalId}#${card.id}`;
+  for (const card of targets) {
+    const externalId = card.id ? `${input.externalId}#${card.id}` : input.externalId;
     const data = {
       cardId: card.id,
       title: input.title.slice(0, 500),
@@ -366,48 +385,65 @@ export async function getCardGitActivity(userId: string, cardId: string) {
   return rows.map(serializeActivity);
 }
 
-async function moveCardToGroup(cardId: string, boardId: string, group: ListStatusGroup) {
-  const list = await prisma.list.findFirst({
-    where: { boardId, statusGroup: group, archivedAt: null },
-    orderBy: { position: 'asc' },
+async function autoTransition(
+  cardId: string,
+  boardId: string,
+  event: 'opened' | 'merged',
+  actorId: string,
+) {
+  return runBoardTransaction(async (tx) => {
+    const currentCard = await tx.card.findFirst({
+      where: { id: cardId, boardId, deletedAt: null, archivedAt: null },
+      select: { listId: true, updatedAt: true, list: { select: { statusGroup: true } } },
+    });
+    if (!currentCard) return false;
+    const current = currentCard.list.statusGroup;
+    if (event === 'opened' && current !== ListStatusGroup.TODO) return false;
+    if (event === 'merged') {
+      if (current === ListStatusGroup.DONE) return false;
+      const blocker = await tx.cardDependency.findFirst({
+        where: {
+          cardId,
+          dependsOnCard: { deletedAt: null, list: { statusGroup: { not: ListStatusGroup.DONE } } },
+        },
+        select: { id: true },
+      });
+      if (blocker) return false;
+    }
+    const group = event === 'opened' ? ListStatusGroup.IN_PROGRESS : ListStatusGroup.DONE;
+    const list = await tx.list.findFirst({
+      where: { boardId, statusGroup: group, archivedAt: null },
+      orderBy: { position: 'asc' },
+    });
+    if (!list) return false;
+    const last = await tx.card.aggregate({
+      where: { listId: list.id, deletedAt: null },
+      _max: { position: true },
+    });
+    await tx.card.update({
+      where: { id: cardId, deletedAt: null },
+      data: {
+        listId: list.id,
+        position: (last._max.position ?? 0) + 1024,
+        updatedAt: new Date(Math.max(Date.now(), currentCard.updatedAt.getTime() + 1)),
+      },
+    });
+    await tx.activityLog.create({
+      data: {
+        boardId,
+        cardId,
+        actorId,
+        action: 'CARD_MOVED',
+        details: {
+          source: 'GITHUB_WEBHOOK',
+          fromListId: currentCard.listId,
+          toListId: list.id,
+          toStatusGroup: group,
+        },
+      },
+    });
+    return true;
   });
-  if (!list) return false;
-  const last = await prisma.card.aggregate({
-    where: { listId: list.id, deletedAt: null },
-    _max: { position: true },
-  });
-  await prisma.card.update({
-    where: { id: cardId },
-    data: { listId: list.id, position: (last._max.position ?? 0) + 1024 },
-  });
-  return true;
-}
-
-async function dependenciesSatisfied(cardId: string) {
-  const unmet = await prisma.cardDependency.count({
-    where: {
-      cardId,
-      dependsOnCard: { deletedAt: null, list: { statusGroup: { not: ListStatusGroup.DONE } } },
-    },
-  });
-  return unmet === 0;
-}
-
-async function autoTransition(cardId: string, boardId: string, event: 'opened' | 'merged') {
-  const card = await prisma.card.findUnique({
-    where: { id: cardId },
-    select: { list: { select: { statusGroup: true } } },
-  });
-  if (!card) return false;
-  const current = card.list.statusGroup;
-  if (event === 'opened' && current === ListStatusGroup.TODO) {
-    return moveCardToGroup(cardId, boardId, ListStatusGroup.IN_PROGRESS);
-  }
-  if (event === 'merged' && current !== ListStatusGroup.DONE) {
-    if (!(await dependenciesSatisfied(cardId))) return false;
-    return moveCardToGroup(cardId, boardId, ListStatusGroup.DONE);
-  }
-  return false;
 }
 
 type PushPayload = {
@@ -452,7 +488,7 @@ export async function handleWebhook(input: {
   if (!fullName) throw new AppError(400, 'VALIDATION_ERROR', 'Missing repository');
 
   const candidates = await prisma.gitHubConnection.findMany({
-    where: { repoFullName: { equals: fullName, mode: 'insensitive' } },
+    where: { repoFullName: { equals: fullName, mode: 'insensitive' }, webhookStatus: { not: 'REVOKED' } },
   });
   const verified = candidates.filter((c) => {
     try {
@@ -510,7 +546,12 @@ export async function handleWebhook(input: {
             : null;
       if (transition) {
         for (const { cardId } of saved) {
-          if (cardId && (await autoTransition(cardId, connection.boardId, transition))) moved++;
+          if (
+            cardId &&
+            (await autoTransition(cardId, connection.boardId, transition, connection.connectedBy))
+          ) {
+            moved++;
+          }
         }
       }
     }
@@ -628,13 +669,18 @@ export async function internalActivity(boardId: string, repo: string | undefined
     where: { connectionId: { in: connections.map((c) => c.id) } },
     orderBy: { occurredAt: 'desc' },
     take: limit,
-    include: { connection: { select: { repoFullName: true } } },
+    include: {
+      connection: { select: { repoFullName: true } },
+      card: { select: { id: true, cardKey: true } },
+    },
   });
   return {
     board_id: boardId,
     repository: repo ? (connections[0]?.repoFullName ?? null) : null,
     items: rows.map((a) => ({
       repository: a.connection.repoFullName,
+      card_id: a.card?.id ?? null,
+      card_key: a.card?.cardKey ?? null,
       kind: a.activityType === GitActivityType.COMMIT ? 'commit' : 'pull_request',
       identifier:
         a.activityType === GitActivityType.COMMIT
@@ -647,6 +693,52 @@ export async function internalActivity(boardId: string, repo: string | undefined
       url: a.url,
       timestamp: a.occurredAt.toISOString(),
     })),
+  };
+}
+
+export async function internalPullDiff(
+  boardId: string,
+  repo: string | undefined,
+  pullNumber: number,
+  api: GitHubApi = defaultGithubApi,
+) {
+  let connection: GitHubConnection | undefined;
+  if (repo) {
+    connection = await requireInternalConnection(boardId, repo);
+  } else {
+    const connections = await boardConnections(boardId);
+    if (!connections.length) throw accessErrors.notFound('GitHub connection');
+    const matched = await prisma.cardGitActivity.findFirst({
+      where: {
+        connectionId: { in: connections.map((c) => c.id) },
+        activityType: GitActivityType.PULL_REQUEST,
+        OR: [{ externalId: String(pullNumber) }, { externalId: { startsWith: `${pullNumber}#` } }],
+      },
+      select: { connectionId: true },
+    });
+    connection = connections.find((c) => c.id === matched?.connectionId) ?? connections[0];
+    if (!connection) throw accessErrors.notFound('GitHub connection');
+    if (connection.webhookStatus === 'REVOKED') {
+      throw new AppError(401, 'GITHUB_TOKEN_INVALID', 'GitHub integration was revoked');
+    }
+  }
+
+  const pr = await api.getPullRequestDiff(
+    await resolveToken(connection),
+    connection.repoFullName,
+    pullNumber,
+  );
+  const redacted = redactSecrets(pr.diff);
+  const truncated = redacted.length > MAX_PR_DIFF_CHARS;
+  return {
+    board_id: boardId,
+    repo: connection.repoFullName,
+    pull_number: pr.number,
+    title: redactSecrets(pr.title),
+    state: pr.state.toLowerCase(),
+    url: pr.url,
+    diff_text: truncated ? redacted.slice(0, MAX_PR_DIFF_CHARS) : redacted,
+    truncated,
   };
 }
 

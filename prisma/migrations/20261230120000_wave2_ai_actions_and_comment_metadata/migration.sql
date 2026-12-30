@@ -1,0 +1,8 @@
+-- Wave 2: Add 4 HITL write action types and Comment.metadata for AI proposal attribution
+
+ALTER TYPE "AiActionType" ADD VALUE IF NOT EXISTS 'UPDATE_CARD';
+ALTER TYPE "AiActionType" ADD VALUE IF NOT EXISTS 'ADD_CARD_COMMENT';
+ALTER TYPE "AiActionType" ADD VALUE IF NOT EXISTS 'CREATE_QUICK_NOTE';
+ALTER TYPE "AiActionType" ADD VALUE IF NOT EXISTS 'ARCHIVE_CARD';
+
+ALTER TABLE "Comment" ADD COLUMN IF NOT EXISTS "metadata" JSONB;

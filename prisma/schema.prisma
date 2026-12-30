@@ -97,6 +97,10 @@ enum AiActionType {
   REASSIGN_CARD
   MOVE_CARD
   LINK_DEPENDENCIES
+  UPDATE_CARD
+  ADD_CARD_COMMENT
+  CREATE_QUICK_NOTE
+  ARCHIVE_CARD
 }
 
 model User {
@@ -426,6 +430,7 @@ model Comment {
   cardId    String    @db.Uuid
   userId    String    @db.Uuid
   content   String
+  metadata  Json?     @db.JsonB
   createdAt DateTime  @default(now()) @db.Timestamptz(3)
   updatedAt DateTime  @updatedAt @db.Timestamptz(3)
   deletedAt DateTime? @db.Timestamptz(3)
@@ -534,6 +539,7 @@ model KnowledgeDocument {
   @@index([boardId], map: "idx_documents_board_id")
   @@index([status], map: "idx_documents_status")
   @@index([boardId, deletedAt], map: "idx_documents_board_deleted_at")
+  // Partial unique index (board_id, checksum) WHERE deleted_at IS NULL is managed in SQL migration.
   @@map("documents")
 }
 
@@ -621,9 +627,10 @@ model AiMessage {
   content        String         @db.Text
   citations       Json?          @db.JsonB
   toolCalls       Json?          @db.JsonB
-  referencedCards Json?          @db.JsonB
-  status          String?
-  executionSteps  Json?          @db.JsonB
+  referencedCards  Json?          @db.JsonB
+  githubReferences Json?          @db.JsonB
+  status           String?
+  executionSteps   Json?          @db.JsonB
   createdAt       DateTime       @default(now()) @db.Timestamptz(3)
   conversation    AiConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   proposals       AiProposal[]

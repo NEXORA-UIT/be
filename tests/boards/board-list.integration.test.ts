@@ -429,9 +429,9 @@ describe('Board and List REST flows', () => {
       orderBy: [{ position: 'asc' }, { id: 'asc' }],
     });
     assert.equal(new Set(archivedListCards.map((card) => card.position)).size, 3);
-    assert.ok(
-      (await prisma.card.findUniqueOrThrow({ where: { id: targetCard.id } })).updatedAt >
-        targetCard.updatedAt,
+    assert.equal(
+      (await prisma.card.findUniqueOrThrow({ where: { id: targetCard.id } })).updatedAt.getTime(),
+      targetCard.updatedAt.getTime(),
     );
     assert.ok(archivedListCards.some((card) => card.id === anotherMovedCard.id));
     assert.equal(

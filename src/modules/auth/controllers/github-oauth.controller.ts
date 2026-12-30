@@ -7,7 +7,11 @@ import {
   type GitHubOAuthCallbackDto,
   type GitHubOAuthStartDto,
 } from '../dto/github-oauth.schema.js';
-import { completeGitHubOAuth, startGitHubOAuth } from '../services/github-oauth.service.js';
+import {
+  completeGitHubOAuth,
+  startGitHubOAuth,
+  unlinkGitHubAccount,
+} from '../services/github-oauth.service.js';
 import { setRefreshTokenCookie } from './auth.controller.js';
 
 export async function startGitHubOAuthController(request: Request, response: Response) {
@@ -56,5 +60,10 @@ export async function handleGitHubOAuthCallbackController(request: Request, resp
     setRefreshTokenCookie(response, result.refreshToken);
   }
 
+  response.status(200).json({ success: true, data: result });
+}
+
+export async function unlinkGitHubOAuthController(request: Request, response: Response) {
+  const result = await unlinkGitHubAccount(request.auth.userId);
   response.status(200).json({ success: true, data: result });
 }

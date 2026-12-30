@@ -277,7 +277,7 @@ describe('Knowledge Base module (be#10)', () => {
     assert.ok(disposition.includes("filename*=UTF-8''"));
     assert.equal(await downloadRes.text(), fileContent);
 
-    // 4. Upload failure -> 201 FAILED, then Retry -> 200 READY with new processingGeneration
+    // 4. Upload failure -> real HTTP 502 AI_EXTRACTION_FAILED (row persisted as FAILED), then Retry -> 200 READY with new processingGeneration
     nextUploadShouldFail = true;
     const failForm = new FormData();
     failForm.append('file', new Blob(['retry test content'], { type: 'text/plain' }), 'retry.txt');
@@ -286,21 +286,32 @@ describe('Knowledge Base module (be#10)', () => {
       headers: { authorization: `Bearer ${owner.accessToken}` },
       body: failForm,
     });
-    assert.equal(failUploadRes.status, 201);
+    assert.equal(failUploadRes.status, 502);
     const failJson = (await failUploadRes.json()) as {
-      data: {
-        id: string;
-        status: string;
-        processingGeneration: string;
-        errorMessage: string | null;
+      success: boolean;
+      error: {
+        code: string;
+        details: Array<{ documentId: string; status: string }>;
       };
     };
-    assert.equal(failJson.data.status, DocumentStatus.FAILED);
-    assert.ok(failJson.data.errorMessage);
-    const firstGen = failJson.data.processingGeneration;
+    assert.equal(failJson.success, false);
+    assert.equal(failJson.error.code, 'AI_EXTRACTION_FAILED');
+    assert.equal(failJson.error.details[0]?.status, DocumentStatus.FAILED);
+    const failedDocId = failJson.error.details[0]!.documentId;
+    const failedRow = await prisma.knowledgeDocument.findUnique({
+      where: { id: failedDocId },
+      select: { status: true, processingGeneration: true, metadata: true },
+    });
+    assert.equal(failedRow?.status, DocumentStatus.FAILED);
+    assert.ok(
+      failedRow?.metadata &&
+        typeof failedRow.metadata === 'object' &&
+        'errorMessage' in failedRow.metadata,
+    );
+    const firstGen = failedRow?.processingGeneration;
 
     nextUploadShouldFail = false;
-    const retryRes = await fetch(`${baseUrl}/documents/${failJson.data.id}/retry`, {
+    const retryRes = await fetch(`${baseUrl}/documents/${failedDocId}/retry`, {
       method: 'POST',
       headers: { authorization: `Bearer ${owner.accessToken}` },
     });
@@ -312,7 +323,7 @@ describe('Knowledge Base module (be#10)', () => {
     assert.notEqual(retryJson.data.processingGeneration, firstGen);
     assert.ok(lastUploadBodyText.includes('name="reclaim"'));
     const retriedRow = await prisma.knowledgeDocument.findUnique({
-      where: { id: failJson.data.id },
+      where: { id: failedDocId },
       select: { metadata: true },
     });
     assert.deepEqual(retriedRow?.metadata, {
@@ -409,7 +420,7 @@ describe('Knowledge Base module (be#10)', () => {
     assert.equal(downloadAfterDelete.status, 404);
 
     // Also delete the second document to clean up storage
-    await fetch(`${baseUrl}/documents/${failJson.data.id}`, {
+    await fetch(`${baseUrl}/documents/${failedDocId}`, {
       method: 'DELETE',
       headers: { authorization: `Bearer ${owner.accessToken}` },
     });

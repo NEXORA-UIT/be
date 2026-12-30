@@ -8,7 +8,7 @@ export type OAuthLoginState =
     }
   | {
       provider: 'GITHUB';
-      mode: 'login' | 'connect_repo';
+      mode: 'login' | 'connect_repo' | 'link_account';
       userId?: string;
       boardId?: string;
       returnTo?: string;
@@ -19,6 +19,11 @@ export const oauthStateRepository = {
     const key = AUTH_CACHE_KEY.oauthLogin(tokenHash);
     const value = JSON.stringify(state);
     await redis.set(key, value, { EX: ttlSeconds });
+  },
+
+  async peek(tokenHash: string): Promise<OAuthLoginState | null> {
+    const value = await redis.get(AUTH_CACHE_KEY.oauthLogin(tokenHash));
+    return value ? JSON.parse(value) : null;
   },
 
   async consume(tokenHash: string) {
