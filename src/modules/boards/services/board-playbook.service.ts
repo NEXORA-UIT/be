@@ -355,7 +355,7 @@ const VALID_CARD_PRIORITIES = new Set<string>(Object.values(CardPriority));
 
 const srsPlannerTaskSchema = z.object({
   title: z.string().trim().min(1).max(120),
-  description: z.string().trim().max(10_000).optional(),
+  description: z.string().trim().max(20_000).optional(),
   role: z.string().trim().nullable().optional(),
   priority: z.string().trim().nullable().optional(),
   suggestedAssigneeId: z.string().trim().nullable().optional(),
@@ -377,7 +377,7 @@ function normalizeLlmTasks(raw: unknown): SrsPlannerLlmTask[] {
     const title = item.title.slice(0, 120);
     const description = (
       item.description && item.description.length > 0 ? item.description : title
-    ).slice(0, 10_000);
+    ).slice(0, 20_000);
     const rawRole = (item.role ?? '').toUpperCase();
     const role = VALID_FUNCTIONAL_ROLES.has(rawRole)
       ? (rawRole as FunctionalRole)
@@ -593,7 +593,10 @@ export const SRS_PROMPT_MAX_CHARS = 12_000;
 
 /** Neutralises any attempt to close/reopen the untrusted-document delimiter from inside the SRS. */
 export function escapeSrsDocument(text: string): string {
-  return text.replace(/<(\/?)\s*untrusted_srs_document(?:[\s/][^>]*)?>/gi, '&lt;$1untrusted_srs_document&gt;');
+  return text.replace(
+    /<(\/?)\s*untrusted_srs_document(?:[\s/][^>]*)?>/gi,
+    '&lt;$1untrusted_srs_document&gt;',
+  );
 }
 
 export function buildSrsPlannerPrompts(params: {
@@ -706,7 +709,10 @@ export async function generateSrsSprintPlan(
     if (!doc) throw accessErrors.notFound('Tài liệu SRS');
     sourceDocTitle = doc.fileName;
     documentChunksTruncated = doc.chunks.length > 25;
-    documentText = doc.chunks.slice(0, 25).map((c: { content: string }) => c.content).join('\n');
+    documentText = doc.chunks
+      .slice(0, 25)
+      .map((c: { content: string }) => c.content)
+      .join('\n');
   }
 
   const combinedText = [dto.srsText?.trim(), documentText.trim()].filter(Boolean).join('\n\n');

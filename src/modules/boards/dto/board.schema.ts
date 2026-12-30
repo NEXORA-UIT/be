@@ -6,7 +6,34 @@ const resourceIdSchema = z.string().uuid();
 const boardNameSchema = z.string().trim().min(1).max(120);
 const descriptionSchema = z.string().trim().max(2000).nullable();
 const coverColorSchema = z.string().regex(/^#[0-9A-Fa-f]{6}$/);
-const coverUrlSchema = z.url().nullable();
+
+export const BACKGROUND_PRESETS = ['aurora', 'coast', 'meadow', 'dusk'] as const;
+export type BackgroundPreset = (typeof BACKGROUND_PRESETS)[number];
+
+function isSafeBoardMediaUrl(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || /\s/.test(trimmed)) return false;
+  if (trimmed.startsWith('/api/v1/boards/')) {
+    return !trimmed.includes('..') && !trimmed.includes('\\');
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+const boardMediaUrlSchema = z
+  .string()
+  .trim()
+  .max(2048)
+  .refine(isSafeBoardMediaUrl, {
+    message: 'URL chỉ cho phép https:, http: hoặc đường dẫn tương đối /api/v1/boards/...',
+  })
+  .nullable();
+
+const backgroundPresetSchema = z.enum(BACKGROUND_PRESETS).nullable();
 
 export const FUNCTIONAL_ROLES = [
   'PM',
@@ -24,7 +51,9 @@ export const createBoardSchema = z.strictObject({
   name: boardNameSchema,
   description: descriptionSchema.optional(),
   coverColor: coverColorSchema.nullable().optional(),
-  coverUrl: coverUrlSchema.optional(),
+  coverUrl: boardMediaUrlSchema.optional(),
+  backgroundUrl: boardMediaUrlSchema.optional(),
+  backgroundPreset: backgroundPresetSchema.optional(),
   pmId: resourceIdSchema.optional(),
 });
 

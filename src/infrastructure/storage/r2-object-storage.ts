@@ -64,7 +64,7 @@ export class R2ObjectStorage implements ObjectStorage {
   }
 
   async put(content: Uint8Array, options: ObjectStoragePutOptions): Promise<string> {
-    const { storageKey, contentType, fileName } = options;
+    const { storageKey, contentType, fileName, contentDisposition } = options;
     assertValidAttachmentStorageKey(storageKey);
     const encodedFileName = encodeURIComponent(fileName).replace(
       /[!'()*]/g,
@@ -76,7 +76,7 @@ export class R2ObjectStorage implements ObjectStorage {
         Key: storageKey,
         Body: content,
         ContentType: contentType,
-        ContentDisposition: `attachment; filename*=UTF-8''${encodedFileName}`,
+        ContentDisposition: contentDisposition ?? `attachment; filename*=UTF-8''${encodedFileName}`,
       }),
     );
     return storageKey;

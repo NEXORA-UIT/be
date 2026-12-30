@@ -1,8 +1,16 @@
 import { Router, type Request } from 'express';
+import multer from 'multer';
 import { z } from 'zod';
 import { AppError } from '../../../shared/errors/app.error.js';
 import { requireAuth } from '../../auth/middlewares/require-auth.middleware.js';
 import { validateBody } from '../../../shared/middlewares/validate-body.middleware.js';
+import {
+  deleteBoardMedia,
+  getBoardMedia,
+  MAX_BOARD_MEDIA_BYTES,
+  uploadBoardMedia,
+  type BoardMediaKind,
+} from '../services/board-media.service.js';
 import {
   getBoardPlaybook,
   PLAYBOOK_TEMPLATES,
@@ -186,3 +194,70 @@ boardsRouter.patch(
   archiveListController,
 );
 boardsRouter.patch('/lists/:id/restore', requireAuth, restoreListController);
+
+const boardMediaUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_BOARD_MEDIA_BYTES },
+});
+
+function registerBoardMediaRoutes(kind: BoardMediaKind) {
+  boardsRouter.post(
+    `/boards/:boardId/${kind}`,
+    requireAuth,
+    boardMediaUpload.single('file'),
+    async (request, response, next) => {
+      try {
+        const boardId = paramUuid(request, 'boardId');
+        const file = request.file;
+        if (!file) {
+          throw new AppError(400, 'BOARD_MEDIA_REQUIRED', 'Vui lòng chọn tệp ảnh để tải lên');
+        }
+        const data = await uploadBoardMedia(request.auth.userId, boardId, kind, {
+          buffer: file.buffer,
+          originalname: file.originalname,
+          mimetype: file.mimetype,
+        });
+        response.status(200).json({ success: true, data });
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  boardsRouter.delete(`/boards/:boardId/${kind}`, requireAuth, async (request, response, next) => {
+    try {
+      const boardId = paramUuid(request, 'boardId');
+      const data = await deleteBoardMedia(request.auth.userId, boardId, kind);
+      response.status(200).json({ success: true, data });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  boardsRouter.get(
+    `/boards/:boardId/${kind}/:storageKey`,
+    requireAuth,
+    async (request, response, next) => {
+      try {
+        const boardId = paramUuid(request, 'boardId');
+        const storageKey = String(request.params.storageKey ?? '');
+        const { content, contentType } = await getBoardMedia(
+          request.auth.userId,
+          boardId,
+          kind,
+          storageKey,
+        );
+        response.setHeader('Content-Type', contentType);
+        response.setHeader('Content-Disposition', 'inline');
+        response.setHeader('X-Content-Type-Options', 'nosniff');
+        response.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+        response.status(200).send(content);
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+}
+
+registerBoardMediaRoutes('cover');
+registerBoardMediaRoutes('background');

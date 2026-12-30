@@ -100,6 +100,8 @@ export async function createBoard(userId: string, workspaceId: string, input: Cr
         description: input.description,
         coverColor: input.coverColor,
         coverUrl: input.coverUrl,
+        backgroundUrl: input.backgroundUrl,
+        backgroundPreset: input.backgroundPreset,
         memberships: {
           create: {
             userId: pmId,
@@ -223,7 +225,11 @@ export async function deleteArchivedBoard(
         'Không thể xác định tệp đính kèm; dữ liệu Board được giữ lại để kiểm tra',
       );
     }
-    for (const storageKey of storageKeys) {
+    const boardMediaStorageKeys = [board.coverStorageKey, board.backgroundStorageKey].filter(
+      (key): key is string => Boolean(key),
+    );
+    const mergedStorageKeys = [...new Set([...storageKeys, ...boardMediaStorageKeys])];
+    for (const storageKey of mergedStorageKeys) {
       try {
         assertValidAttachmentStorageKey(storageKey);
       } catch {

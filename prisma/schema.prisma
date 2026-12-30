@@ -238,8 +238,12 @@ model Board {
   workspaceId   String            @db.Uuid
   name          String
   description   String?
-  coverColor    String?
-  coverUrl      String?
+  coverColor           String?
+  coverUrl             String?
+  coverStorageKey      String?           @unique
+  backgroundUrl        String?
+  backgroundStorageKey String?           @unique
+  backgroundPreset     String?
   archivedAt       DateTime?         @db.Timestamptz(3)
   playbookTemplate String?
   playbookMarkdown String?           @db.Text

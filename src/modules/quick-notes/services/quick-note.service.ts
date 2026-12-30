@@ -32,6 +32,17 @@ export async function deleteUserQuickNote(userId: string, id: string) {
   if (result.count !== 1) throw accessErrors.notFound('QuickNote');
 }
 
+function deriveCardTitleFromNote(content: string): string {
+  const firstLine = content.split(/\r?\n/, 1)[0]?.trim() ?? '';
+  const stripped = firstLine
+    .replace(/^(?:>\s*)+/, '')
+    .replace(/^#{1,6}\s+/, '')
+    .replace(/^[-*+]\s+\[[ xX]\]\s+/, '')
+    .replace(/^[-*+]\s+/, '')
+    .trim();
+  return stripped.slice(0, 255) || 'Quick note';
+}
+
 export async function convertUserQuickNoteToCard(
   userId: string,
   id: string,
@@ -52,7 +63,7 @@ export async function convertUserQuickNoteToCard(
       select: { boardId: true },
     });
     if (!list || list.boardId !== target.boardId) throw accessErrors.notFound('List');
-    const title = note.content.split(/\r?\n/, 1)[0]?.trim().slice(0, 255) || 'Quick note';
+    const title = deriveCardTitleFromNote(note.content);
     const card = await createCardInTransaction(transaction, userId, target.listId, {
       title,
       description: note.content,
