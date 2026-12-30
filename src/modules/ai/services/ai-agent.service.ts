@@ -1,3 +1,4 @@
+import { broadcastAiProposalUpdated } from './ai-proposal.service.js';
 import { AiActionType, AiMessageRole, AiProposalStatus, BoardRole, Prisma } from '@prisma/client';
 import type { Response } from 'express';
 import { prisma } from '../../../infrastructure/database/prisma.js';
@@ -116,7 +117,7 @@ async function requireActiveBoardAiAccess(userId: string, boardId: string) {
 export async function listConversations(userId: string, boardId: string) {
   await requireActiveBoardAiAccess(userId, boardId);
   return prisma.aiConversation.findMany({
-    where: { boardId, userId, NOT: { title: '__KB_RAG_HISTORY__' } },
+    where: { boardId, userId, OR: [{ title: null }, { NOT: { title: '__KB_RAG_HISTORY__' } }] },
     orderBy: { updatedAt: 'desc' },
     take: 50,
     select: {
@@ -137,26 +138,122 @@ export async function createConversation(userId: string, boardId: string, title?
   });
 }
 
-export async function getConversation(userId: string, boardId: string, conversationId: string) {
+export async function getConversation(
+  userId: string,
+  boardId: string,
+  conversationId: string,
+  options?: { proposalStatus?: AiProposalStatus },
+) {
   await requireActiveBoardAiAccess(userId, boardId);
+  const exists = await prisma.aiConversation.findFirst({
+    where: {
+      id: conversationId,
+      boardId,
+      userId,
+      OR: [{ title: null }, { NOT: { title: '__KB_RAG_HISTORY__' } }],
+    },
+    select: { id: true },
+  });
+  if (!exists) throw accessErrors.notFound('AI Conversation');
+
+  // Lazy expiry: mark overdue PENDING proposals as EXPIRED before returning
+  const expired = await prisma.aiProposal.updateManyAndReturn({
+    where: {
+      conversationId,
+      status: AiProposalStatus.PENDING,
+      expiresAt: { lte: new Date() },
+    },
+    data: { status: AiProposalStatus.EXPIRED },
+    select: { id: true, requestedBy: true, actionType: true },
+  });
+  for (const proposal of expired) {
+    await broadcastAiProposalUpdated(boardId, proposal.requestedBy, {
+      proposalId: proposal.id,
+      status: AiProposalStatus.EXPIRED,
+      actionType: proposal.actionType,
+      conversationId,
+    });
+  }
+
   const conversation = await prisma.aiConversation.findFirst({
     where: { id: conversationId, boardId, userId },
     include: {
       messages: { orderBy: { createdAt: 'asc' } },
-      proposals: { orderBy: { createdAt: 'desc' } },
+      proposals: {
+        orderBy: { createdAt: 'asc' },
+      },
     },
   });
   if (!conversation) throw accessErrors.notFound('AI Conversation');
-  return conversation;
+
+  const proposalIdsByMessageId = new Map<string, string[]>();
+  for (const proposal of conversation.proposals) {
+    if (!proposal.messageId) continue;
+    const list = proposalIdsByMessageId.get(proposal.messageId);
+    if (list) {
+      list.push(proposal.id);
+    } else {
+      proposalIdsByMessageId.set(proposal.messageId, [proposal.id]);
+    }
+  }
+
+  return {
+    ...conversation,
+    proposals: conversation.proposals.filter(
+      (proposal) => !options?.proposalStatus || proposal.status === options.proposalStatus,
+    ),
+    messages: conversation.messages.map((msg) => ({
+      ...msg,
+      proposalIds: proposalIdsByMessageId.get(msg.id) ?? [],
+    })),
+  };
 }
 
 export async function deleteConversation(userId: string, boardId: string, conversationId: string) {
   await requireActiveBoardAiAccess(userId, boardId);
   const deleted = await prisma.aiConversation.deleteMany({
-    where: { id: conversationId, boardId, userId },
+    where: {
+      id: conversationId,
+      boardId,
+      userId,
+      OR: [{ title: null }, { NOT: { title: '__KB_RAG_HISTORY__' } }],
+    },
   });
   if (deleted.count === 0) throw accessErrors.notFound('AI Conversation');
   return { id: conversationId, deleted: true };
+}
+
+function sanitizeGithubUrl(rawUrl: unknown): string | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /\s|[\p{Cc}]/u.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      parsed.protocol !== 'https:' ||
+      parsed.hostname !== 'github.com' ||
+      parsed.port !== '' ||
+      parsed.username !== '' ||
+      parsed.password !== '' ||
+      !/^https:\/\/github\.com(?::443)?(?:[/?#]|$)/i.test(trimmed)
+    ) {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export interface SanitizedGithubReference {
+  label: string;
+  kind: string;
+  repo: string;
+  url: string | null;
+  path?: string;
+  ref?: string;
+  title?: string;
+  identifier?: string;
 }
 
 function redactJsonValue(value: unknown): unknown {
@@ -174,8 +271,14 @@ function redactJsonValue(value: unknown): unknown {
 
 export const STREAM_DLP_WINDOW_CHARS = 192;
 const MAX_NON_PEM_HOLDBACK_CHARS = 4096;
-const PEM_BEGIN_RE = new RegExp(`-----BEGIN${PEM_LABEL_SEPARATOR}${PEM_HEADER_PATTERN}PRIVATE KEY(?: BLOCK)?-----`, 'i');
-const PEM_END_RE = new RegExp(`-----END${PEM_LABEL_SEPARATOR}${PEM_HEADER_PATTERN}PRIVATE KEY(?: BLOCK)?-----`, 'i');
+const PEM_BEGIN_RE = new RegExp(
+  `-----BEGIN${PEM_LABEL_SEPARATOR}${PEM_HEADER_PATTERN}PRIVATE KEY(?: BLOCK)?-----`,
+  'i',
+);
+const PEM_END_RE = new RegExp(
+  `-----END${PEM_LABEL_SEPARATOR}${PEM_HEADER_PATTERN}PRIVATE KEY(?: BLOCK)?-----`,
+  'i',
+);
 // Max chars a `-----BEGIN <header>` may span before we stop treating it as a pending PEM header.
 const MAX_PEM_HEADER_SPAN = 1_100;
 
@@ -370,7 +473,14 @@ export function createDlpStreamRedactor(minHoldbackChars: number = STREAM_DLP_WI
   // Raw (not yet emitted) holdback bytes; '' while inside a PEM block / swallowed secret token
   const peekPending = (): string => (inPemBlock || inSecretToken ? '' : rawBuffer);
 
-  return { push, finalize, peekPending };
+  const reset = (): void => {
+    rawBuffer = '';
+    inPemBlock = false;
+    pemTail = '';
+    inSecretToken = false;
+  };
+
+  return { push, finalize, peekPending, reset };
 }
 
 class CanaryLeakError extends Error {
@@ -460,7 +570,12 @@ export async function streamAgentChat(
   let history: Array<{ role: 'user' | 'assistant'; content: string }> = [];
   if (conversationId) {
     const exists = await prisma.aiConversation.findFirst({
-      where: { id: conversationId, boardId, userId },
+      where: {
+        id: conversationId,
+        boardId,
+        userId,
+        OR: [{ title: null }, { NOT: { title: '__KB_RAG_HISTORY__' } }],
+      },
       select: { id: true },
     });
     if (!exists) throw accessErrors.notFound('AI Conversation');
@@ -609,6 +724,59 @@ export async function streamAgentChat(
           continue;
         }
 
+        if (frame.event === 'replace') {
+          dlpStreamer.reset();
+          accumulatedDelta = '';
+          streamedDeltaChars = 0;
+
+          const rawReplaceObj =
+            isJson && parsedFrame && typeof parsedFrame === 'object'
+              ? (parsedFrame as Record<string, unknown>)
+              : null;
+          const requestId =
+            typeof rawReplaceObj?.requestId === 'string'
+              ? rawReplaceObj.requestId
+              : typeof rawReplaceObj?.request_id === 'string'
+                ? rawReplaceObj.request_id
+                : undefined;
+          const rawReplaceText =
+            typeof rawReplaceObj?.text === 'string'
+              ? rawReplaceObj.text
+              : typeof parsedFrame === 'string'
+                ? parsedFrame
+                : '';
+
+          let safeReplaceText = '';
+          if (rawReplaceText.length > 0) {
+            const replaceScan = await scanOutputWithFirewall(rawReplaceText, fetchImpl, {
+              userId,
+              workspaceId: access.workspaceId,
+              boardId,
+            });
+            if (replaceScan.canaryLeaked) {
+              console.warn('[security] prompt-firewall replace CANARY_LEAK detected — aborting', {
+                boardId,
+                userId,
+              });
+              writeSse(response, 'error', CANARY_BLOCK_EVENT);
+              hadError = true;
+              return;
+            }
+            if (replaceScan.alertTriggered) {
+              console.warn('[security] prompt-firewall replace output alert', { boardId, userId });
+            }
+            safeReplaceText = redactSecrets(replaceScan.redactedText);
+            accumulatedDelta = safeReplaceText;
+            streamedDeltaChars = safeReplaceText.length;
+          }
+
+          writeSse(response, 'replace', {
+            ...(requestId ? { requestId } : {}),
+            text: safeReplaceText,
+          });
+          continue;
+        }
+
         if (frame.event === 'delta' && isJson && parsedFrame && typeof parsedFrame === 'object') {
           const text = (parsedFrame as { text?: unknown }).text;
           if (typeof text === 'string' && text.length > 0) {
@@ -684,10 +852,19 @@ export async function streamAgentChat(
         }
       }
 
-      const scanJsonField = async <T>(field: T): Promise<T> => {
-        if (field === undefined || field === null) return field;
-        const serialized = JSON.stringify(field);
-        const scan = await scanOutputWithFirewall(serialized, fetchImpl, firewallContext);
+      const structuredScanSignal = AbortSignal.any([
+        abortController.signal,
+        AbortSignal.timeout(3_000),
+      ]);
+      const scanStructuredText = async (text: string): Promise<string> => {
+        abortController.signal.throwIfAborted();
+        const scan = await scanOutputWithFirewall(
+          text,
+          fetchImpl,
+          firewallContext,
+          structuredScanSignal,
+        );
+        abortController.signal.throwIfAborted();
         if (scan.canaryLeaked) {
           console.warn('[security] prompt-firewall structured CANARY_LEAK detected — aborting', {
             boardId,
@@ -702,14 +879,84 @@ export async function streamAgentChat(
             alertTriggered: scan.alertTriggered,
           });
         }
+        return scan.redactedText;
+      };
+
+      const scanJsonField = async <T>(field: T): Promise<T> => {
+        const serialized = JSON.stringify(field);
+        const scanned = await scanStructuredText(serialized);
         try {
-          return redactJsonValue(JSON.parse(scan.redactedText)) as T;
-        } catch {
-          if (scan.alertTriggered || scan.canaryLeaked) {
-            return (Array.isArray(field) ? [] : null) as T;
-          }
-          return redactJsonValue(field) as T;
+          return redactJsonValue(JSON.parse(scanned)) as T;
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
         }
+
+        // Some firewall substitutions break JSON escaping. Scan original string values
+        // with the same deadline and bound the number of outstanding requests.
+        const jobs: Array<() => Promise<void>> = [];
+        const visit = (value: unknown, assign: (value: unknown) => void): void => {
+          if (typeof value === 'string') {
+            jobs.push(async () => assign(redactSecrets(await scanStructuredText(value))));
+          } else if (Array.isArray(value)) {
+            const out = new Array<unknown>(value.length);
+            assign(out);
+            value.forEach((item, index) => visit(item, (safe) => (out[index] = safe)));
+          } else if (value && typeof value === 'object') {
+            const out: Record<string, unknown> = Object.create(null);
+            assign(out);
+            for (const [key, item] of Object.entries(value)) {
+              visit(item, (safe) => (out[redactSecrets(key)] = safe));
+            }
+          } else {
+            assign(value);
+          }
+        };
+
+        let output: unknown;
+        visit(field, (value) => (output = value));
+        let nextJob = 0;
+        await Promise.all(
+          Array.from({ length: Math.min(4, jobs.length) }, async () => {
+            while (nextJob < jobs.length) {
+              const job = jobs[nextJob++]!;
+              await job();
+            }
+          }),
+        );
+        return output as T;
+      };
+
+      const sanitizeGithubReferences = (refs: unknown[]): SanitizedGithubReference[] => {
+        const out: SanitizedGithubReference[] = [];
+        for (const item of refs) {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+          const rec = item as Record<string, unknown>;
+          const label = typeof rec.label === 'string' ? rec.label : '';
+          const kind = typeof rec.kind === 'string' ? rec.kind : '';
+          const rawRepo =
+            typeof rec.repo === 'string'
+              ? rec.repo
+              : typeof rec.repository === 'string'
+                ? rec.repository
+                : '';
+          const repo = rawRepo;
+          const url = sanitizeGithubUrl(rec.url);
+          const entry: SanitizedGithubReference = { label, kind, repo, url };
+          if (typeof rec.path === 'string' && rec.path.trim()) {
+            entry.path = rec.path;
+          }
+          if (typeof rec.ref === 'string' && rec.ref.trim()) {
+            entry.ref = rec.ref;
+          }
+          if (typeof rec.title === 'string' && rec.title.trim()) {
+            entry.title = rec.title;
+          }
+          if (typeof rec.identifier === 'string' && rec.identifier.trim()) {
+            entry.identifier = rec.identifier;
+          }
+          out.push(entry);
+        }
+        return out;
       };
 
       const scannedCitations = Array.isArray(donePayload.citations)
@@ -723,6 +970,14 @@ export async function streamAgentChat(
         : Array.isArray(donePayload.referencedCards)
           ? await scanJsonField(donePayload.referencedCards)
           : undefined;
+      const rawGithubReferences = Array.isArray(donePayload.github_references)
+        ? donePayload.github_references
+        : Array.isArray(donePayload.githubReferences)
+          ? donePayload.githubReferences
+          : undefined;
+      const scannedGithubReferences = rawGithubReferences
+        ? sanitizeGithubReferences(await scanJsonField(rawGithubReferences))
+        : undefined;
       const scannedExecutionSteps = Array.isArray(donePayload.execution_steps)
         ? await scanJsonField(donePayload.execution_steps)
         : Array.isArray(donePayload.executionSteps)
@@ -733,7 +988,7 @@ export async function streamAgentChat(
         : Array.isArray(donePayload.proposals)
           ? donePayload.proposals
           : undefined;
-      const scannedProposals = rawUpstreamProposals
+      const scannedProposals = canPropose && rawUpstreamProposals
         ? await scanJsonField(rawUpstreamProposals)
         : undefined;
 
@@ -744,6 +999,8 @@ export async function streamAgentChat(
         'tool_calls',
         'referenced_cards',
         'referencedCards',
+        'github_references',
+        'githubReferences',
         'execution_steps',
         'executionSteps',
         'proposed_actions',
@@ -777,6 +1034,9 @@ export async function streamAgentChat(
                 : 'referencedCards']: scannedReferencedCards,
             }
           : {}),
+        ...(scannedGithubReferences !== undefined
+          ? { githubReferences: scannedGithubReferences }
+          : {}),
         ...(scannedExecutionSteps !== undefined
           ? {
               [Array.isArray(donePayload.execution_steps) ? 'execution_steps' : 'executionSteps']:
@@ -785,11 +1045,13 @@ export async function streamAgentChat(
           : {}),
         ...(scannedCitations !== undefined ? { citations: scannedCitations } : {}),
         ...(scannedToolCalls !== undefined ? { tool_calls: scannedToolCalls } : {}),
-        ...(Array.isArray(donePayload.proposed_actions)
-          ? { proposed_actions: scannedProposals ?? [] }
-          : Array.isArray(donePayload.proposals)
-            ? { proposals: scannedProposals ?? [] }
-            : {}),
+        ...(canPropose
+          ? Array.isArray(donePayload.proposed_actions)
+            ? { proposed_actions: scannedProposals ?? [] }
+            : Array.isArray(donePayload.proposals)
+              ? { proposals: scannedProposals ?? [] }
+              : {}
+          : {}),
       };
 
       // Best-effort token & cost usage logging
@@ -856,6 +1118,9 @@ export async function streamAgentChat(
       const referencedCards = Array.isArray(scannedReferencedCards)
         ? (scannedReferencedCards as Prisma.InputJsonValue)
         : Prisma.JsonNull;
+      const githubReferences = Array.isArray(scannedGithubReferences)
+        ? (scannedGithubReferences as unknown as Prisma.InputJsonValue)
+        : Prisma.JsonNull;
       const executionSteps = Array.isArray(scannedExecutionSteps)
         ? (scannedExecutionSteps as Prisma.InputJsonValue)
         : Prisma.JsonNull;
@@ -887,6 +1152,7 @@ export async function streamAgentChat(
               citations,
               toolCalls,
               referencedCards,
+              githubReferences,
               status: messageStatus ?? null,
               executionSteps,
             },
