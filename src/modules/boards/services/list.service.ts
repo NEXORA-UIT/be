@@ -176,11 +176,6 @@ export async function archiveList(userId: string, listId: string, input: Archive
       if (!target || target.boardId !== list.boardId || target.archivedAt || target.id === listId) {
         throw accessErrors.notFound('List đích');
       }
-      if (target.statusGroup === ListStatusGroup.DONE) {
-        for (const card of activeCards) {
-          await assertCardCanEnterDone(transaction, card.id);
-        }
-      }
       const targetCards = await transaction.card.findMany({
         where: { listId: target.id, archivedAt: null, deletedAt: null },
         select: { id: true, position: true, updatedAt: true },
@@ -222,6 +217,11 @@ export async function archiveList(userId: string, listId: string, input: Archive
             details: { fromListId: listId, toListId: target.id, reason: 'LIST_ARCHIVED' },
           },
         });
+      }
+      if (target.statusGroup === ListStatusGroup.DONE) {
+        for (const card of activeCards) {
+          await assertCardCanEnterDone(transaction, card.id);
+        }
       }
     } else if (input.archiveCards && activeCards.length > 0) {
       const archivedAt = new Date();

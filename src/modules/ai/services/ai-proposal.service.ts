@@ -730,7 +730,7 @@ export async function decideProposal(
             const blockingCards = unmetDeps.map((d) => d.dependsOnCard);
             throw new AppError(
               409,
-              'DEPENDENCY_NOT_MET',
+              'DEPENDENCIES_UNSATISFIED',
               'Cannot move card to DONE while upstream dependencies are incomplete',
               { blockingCards },
             );

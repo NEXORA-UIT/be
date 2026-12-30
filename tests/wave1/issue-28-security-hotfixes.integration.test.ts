@@ -288,7 +288,9 @@ describe('Issue #28: P1 Security & Integrity Hotfixes', () => {
         data: { cardId: dependent.id, dependsOnCardId: prereq.id },
       });
 
-      // Active incomplete prerequisite blocks archiveList into DONE
+      const other = lists.find((list) => list.statusGroup === ListStatusGroup.IN_PROGRESS)!;
+      await prisma.card.update({ where: { id: prereq.id }, data: { listId: other.id } });
+      // An incomplete prerequisite outside the move must roll back the entire batch.
       await assert.rejects(
         () =>
           archiveList(owner.user.id, todoList.id, {
@@ -297,6 +299,13 @@ describe('Issue #28: P1 Security & Integrity Hotfixes', () => {
           }),
         (err: unknown) => (err as { code?: string }).code === 'DEPENDENCY_NOT_MET',
       );
+
+      await prisma.card.update({ where: { id: prereq.id }, data: { listId: todoList.id } });
+      await archiveList(owner.user.id, todoList.id, {
+        archiveCards: false,
+        moveCardsToListId: doneList.id,
+      });
+      assert.equal(await prisma.card.count({ where: { boardId: board.id, listId: doneList.id } }), 2);
 
       // Soft-deleting prerequisite unblocks assertCardCanEnterDone
       await prisma.card.update({ where: { id: prereq.id }, data: { deletedAt: new Date() } });
