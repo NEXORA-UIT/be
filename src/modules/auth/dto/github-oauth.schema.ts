@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 export const githubOAuthStartSchema = z.strictObject({
-  mode: z.enum(['login', 'connect_repo']).default('login'),
+  mode: z.enum(['login', 'connect_repo', 'link_account']).default('login'),
   boardId: z.string().uuid().optional(),
   returnTo: z
     .string()

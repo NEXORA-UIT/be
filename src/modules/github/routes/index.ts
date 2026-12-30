@@ -80,7 +80,11 @@ githubRouter.post(
     if (!parsed.success) {
       throw new AppError(400, 'VALIDATION_ERROR', 'Invalid GitHub connection payload');
     }
-    const data = await createConnection(request.auth.userId, id(request, 'boardId'), parsed.data);
+    const data = await createConnection(
+      request.auth.userId,
+      id(request, 'boardId'),
+      parsed.data,
+    );
     response.status(201).json({ success: true, data });
   }),
 );
