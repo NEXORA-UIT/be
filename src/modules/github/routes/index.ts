@@ -17,6 +17,7 @@ import {
   internalActivity,
   internalFile,
   internalListRepos,
+  internalPullDiff,
   internalTree,
   listConnections,
   syncConnection,
@@ -197,5 +198,18 @@ githubInternalRouter.get(
     const limit = limitSchema.safeParse(q(request, 'limit'));
     if (!limit.success) throw new AppError(400, 'VALIDATION_ERROR', 'limit must be 1..50');
     response.json(await internalActivity(id(request, 'boardId'), q(request, 'repo'), limit.data));
+  }),
+);
+
+githubInternalRouter.get(
+  '/boards/:boardId/github/pulls/:pullNumber/diff',
+  wrap(async (request, response) => {
+    const pullParsed = z.coerce.number().int().min(1).safeParse(request.params.pullNumber);
+    if (!pullParsed.success) {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Invalid pullNumber');
+    }
+    response.json(
+      await internalPullDiff(id(request, 'boardId'), q(request, 'repo'), pullParsed.data),
+    );
   }),
 );

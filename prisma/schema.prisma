@@ -97,6 +97,10 @@ enum AiActionType {
   REASSIGN_CARD
   MOVE_CARD
   LINK_DEPENDENCIES
+  UPDATE_CARD
+  ADD_CARD_COMMENT
+  CREATE_QUICK_NOTE
+  ARCHIVE_CARD
 }
 
 model User {
@@ -422,6 +426,7 @@ model Comment {
   cardId    String    @db.Uuid
   userId    String    @db.Uuid
   content   String
+  metadata  Json?     @db.JsonB
   createdAt DateTime  @default(now()) @db.Timestamptz(3)
   updatedAt DateTime  @updatedAt @db.Timestamptz(3)
   deletedAt DateTime? @db.Timestamptz(3)
