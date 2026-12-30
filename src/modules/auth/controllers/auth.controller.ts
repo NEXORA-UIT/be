@@ -153,21 +153,69 @@ export async function resetPasswordController(request: Request, response: Respon
   response.status(200).json({ success: true, data: {} });
 }
 
+const ALLOWED_AVATAR_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+const LOCAL_AVATAR_PREFIX = '/api/v1/auth/avatars/';
+
+function extractLocalAvatarStorageKey(avatarUrl: string | null | undefined): string | null {
+  if (!avatarUrl || !avatarUrl.startsWith(LOCAL_AVATAR_PREFIX)) return null;
+  const key = avatarUrl.slice(LOCAL_AVATAR_PREFIX.length);
+  if (!key) return null;
+  try {
+    assertValidAttachmentStorageKey(key);
+    return key;
+  } catch {
+    return null;
+  }
+}
+
 export async function uploadAvatarController(request: Request, response: Response) {
   const file = request.file;
   if (!file) {
     throw new AppError(400, 'AVATAR_FILE_REQUIRED', 'Vui lòng chọn tệp ảnh đại diện');
   }
 
+  const detectedMime = detectImageContentType(file.buffer);
+  if (!ALLOWED_AVATAR_MIME_TYPES.has(detectedMime)) {
+    throw new AppError(
+      400,
+      'INVALID_AVATAR_TYPE',
+      'Chỉ hỗ trợ ảnh PNG, JPEG, WEBP hoặc GIF hợp lệ',
+    );
+  }
+
+  const previousAvatarKey = extractLocalAvatarStorageKey(request.user?.avatarUrl);
   const storageKey = randomUUID();
   await attachmentStorage.put(file.buffer, {
     storageKey,
-    contentType: file.mimetype,
+    contentType: detectedMime,
     fileName: file.originalname || 'avatar.png',
   });
 
-  const avatarUrl = `/api/v1/auth/avatars/${storageKey}`;
-  const updated = await userRepository.updateProfile(request.auth.userId, { avatarUrl });
+  const avatarUrl = `${LOCAL_AVATAR_PREFIX}${storageKey}`;
+  let updated;
+  try {
+    updated = await userRepository.updateProfile(request.auth.userId, { avatarUrl });
+  } catch (error) {
+    await attachmentStorage.delete(storageKey).catch(() => undefined);
+    throw error;
+  }
+
+  if (previousAvatarKey && previousAvatarKey !== storageKey) {
+    try {
+      await attachmentStorage.delete(previousAvatarKey);
+    } catch {
+      const { prisma } = await import('../../../infrastructure/database/prisma.js');
+      await prisma.pendingObjectCleanup
+        .upsert({
+          where: { storageKey: previousAvatarKey },
+          update: {},
+          create: { storageKey: previousAvatarKey },
+        })
+        .catch(() => undefined);
+    }
+  }
+
+  response.setHeader('X-Content-Type-Options', 'nosniff');
   response.status(200).json({ success: true, data: profile(updated) });
 }
 
@@ -208,6 +256,7 @@ export async function getAvatarController(request: Request, response: Response) 
   try {
     const content = await attachmentStorage.get(storageKey);
     response.type(detectImageContentType(content));
+    response.setHeader('X-Content-Type-Options', 'nosniff');
     response.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
     response.status(200).send(content);
   } catch {

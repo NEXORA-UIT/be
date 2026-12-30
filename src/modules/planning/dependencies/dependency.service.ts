@@ -28,7 +28,7 @@ async function findActiveCard(transaction: PrismaTypes.TransactionClient, cardId
   });
 }
 
-async function canReachCard(
+export async function canReachCard(
   transaction: PrismaTypes.TransactionClient,
   startCardId: string,
   targetCardId: string,
@@ -60,6 +60,7 @@ export async function assertCardCanEnterDone(
     where: {
       cardId,
       dependsOnCard: {
+        deletedAt: null,
         list: { statusGroup: { not: 'DONE' } },
       },
     },

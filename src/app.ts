@@ -106,7 +106,8 @@ const globalApiRateLimiter = rateLimit({
 app.use('/api/v1/github/webhooks', express.raw({ type: 'application/json', limit: '2mb' }));
 // AI chat supports larger multi-turn payloads (256kb).
 app.use('/api/v1/boards/:boardId/ai/chat', express.json({ limit: '256kb' }));
-const parseJson = express.json({ limit: '32kb' });
+// Default JSON body limit (256kb) supports 20,000-char Vietnamese Markdown payloads.
+const parseJson = express.json({ limit: '256kb' });
 app.use(parseJson);
 
 // Swagger UI Documentation
