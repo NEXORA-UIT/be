@@ -92,7 +92,7 @@ describe('QuickNote REST and conversion', () => {
     const { board, lists } = await boardFor(owner);
     const target = lists.find((list) => list.statusGroup === 'TODO')!;
     const created = await call('/quick-notes', 'POST', owner.token, {
-      content: 'Plan release\nKeep these details',
+      content: '1. Plan release\nKeep these details',
     });
     const noteId = created.body.data.id as string;
     assert.equal(
@@ -110,10 +110,10 @@ describe('QuickNote REST and conversion', () => {
     });
     assert.equal(converted.status, 201, JSON.stringify(converted.body));
     assert.equal(converted.body.data.card.title, 'Plan release');
-    assert.equal(converted.body.data.card.description, 'Plan release\nKeep these details');
+    assert.equal(converted.body.data.card.description, '1. Plan release\nKeep these details');
     assert.equal(converted.body.data.card.boardId, board.id);
     assert.equal(converted.body.data.card.listId, target.id);
-    assert.equal(converted.body.data.note.content, 'Plan release\nKeep these details');
+    assert.equal(converted.body.data.note.content, '1. Plan release\nKeep these details');
     assert.ok(converted.body.data.note.convertedAt);
     assert.equal(converted.body.data.note.convertedCardId, converted.body.data.card.id);
     assert.equal(

@@ -85,6 +85,10 @@ describe('Board and List REST flows', () => {
       });
     };
     const png = Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a);
+    const traversal = await call(path, 'PATCH', owner.accessToken, {
+      coverUrl: '/api/v1/boards/%2e%2e/private',
+    });
+    assert.equal(traversal.status, 400);
     const cover = await upload('cover', png);
     const background = await upload('background', png);
     assert.equal(cover.status, 200);
