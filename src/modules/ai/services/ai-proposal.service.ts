@@ -14,6 +14,8 @@ import {
 } from '../../../shared/authorization/access.service.js';
 import { accessErrors } from '../../../shared/authorization/access.errors.js';
 import { AppError } from '../../../shared/errors/app.error.js';
+import { canReachCard } from '../../planning/dependencies/dependency.service.js';
+import { runBoardTransaction } from '../../boards/services/board-transaction.service.js';
 import { assertAiEnabled } from '../../system-admin/middlewares/ai-kill-switch.middleware.js';
 
 const uuid = z.string().uuid();
@@ -537,7 +539,7 @@ export async function decideProposal(
   const validated = parseActionPayload(existing.actionType, rawPayload);
   const snapshots = parseTargetSnapshots(existing.targetSnapshotsJson);
 
-  const txOut = await prisma.$transaction(async (tx) => {
+  const txOut = await runBoardTransaction(async (tx) => {
     // Atomic claim inside transaction prevents concurrent double-approve races
     const claim = await tx.aiProposal.updateMany({
       where: {
@@ -822,13 +824,48 @@ export async function decideProposal(
         if (count !== ids.length) {
           throw accessErrors.notFound('Card');
         }
-        const createdDeps = await tx.cardDependency.createMany({
-          data: links.map((l) => ({ cardId: l.cardId, dependsOnCardId: l.dependsOnCardId })),
-          skipDuplicates: true,
-        });
+        let linkedCount = 0;
+        let skippedCount = 0;
+        for (const link of links) {
+          const duplicate = await tx.cardDependency.findUnique({
+            where: {
+              cardId_dependsOnCardId: {
+                cardId: link.cardId,
+                dependsOnCardId: link.dependsOnCardId,
+              },
+            },
+            select: { id: true },
+          });
+          if (duplicate) {
+            skippedCount += 1;
+            continue;
+          }
+          if (await canReachCard(tx, link.dependsOnCardId, link.cardId)) {
+            throw new AppError(409, 'DEPENDENCY_CYCLE', 'Quan hệ này sẽ tạo vòng lặp phụ thuộc', {
+              cardId: link.cardId,
+              dependsOnCardId: link.dependsOnCardId,
+            });
+          }
+          await tx.cardDependency.create({
+            data: { cardId: link.cardId, dependsOnCardId: link.dependsOnCardId },
+          });
+          await tx.activityLog.create({
+            data: {
+              boardId,
+              cardId: link.cardId,
+              actorId: userId,
+              action: 'CARD_DEPENDENCY_ADDED',
+              details: {
+                dependsOnCardId: link.dependsOnCardId,
+                proposalId: existing.id,
+              },
+            },
+          });
+          linkedCount += 1;
+        }
         executionResult = {
-          linkedCount: createdDeps.count,
-          skippedCount: Math.max(0, links.length - createdDeps.count),
+          linkedCount,
+          skippedCount,
         };
         break;
       }

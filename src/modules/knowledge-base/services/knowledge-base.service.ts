@@ -375,12 +375,34 @@ export async function executeRagQuery(
   });
 
   const firewallScan = await scanOutputWithFirewall(aiResult.answer ?? '', fetch, firewallContext);
+  if (firewallScan.canaryLeaked) {
+    console.warn('[security] prompt-firewall RAG answer CANARY_LEAK detected — blocking response', {
+      boardId,
+      userId,
+    });
+    throw new AppError(
+      403,
+      'CANARY_LEAK_DETECTED',
+      'Response blocked due to security policy violation',
+    );
+  }
   const redactedAnswer = redactSecrets(firewallScan.redactedText);
   const citations: RagCitationDto[] = await Promise.all(
     (aiResult.citations ?? []).map(async (c) => {
       let snippet: string | null = null;
       if (c.snippet) {
         const snippetScan = await scanOutputWithFirewall(c.snippet, fetch, firewallContext);
+        if (snippetScan.canaryLeaked) {
+          console.warn(
+            '[security] prompt-firewall RAG citation CANARY_LEAK detected — blocking response',
+            { boardId, userId, chunkId: c.chunk_id },
+          );
+          throw new AppError(
+            403,
+            'CANARY_LEAK_DETECTED',
+            'Response blocked due to security policy violation',
+          );
+        }
         snippet = redactSecrets(snippetScan.redactedText);
       }
       return {

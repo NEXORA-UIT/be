@@ -371,7 +371,11 @@ export async function retryPendingObjectCleanups(
       where: { storageKey: item.storageKey },
       select: { id: true },
     });
-    if (activeAttachment) {
+    const activeAvatar = await prisma.user.findFirst({
+      where: { avatarUrl: `/api/v1/auth/avatars/${item.storageKey}` },
+      select: { id: true },
+    });
+    if (activeAttachment || activeAvatar) {
       await prisma.pendingObjectCleanup.updateMany({
         where: { id: item.id },
         data: { nextAttemptAt: new Date(now.getTime() + 10 * 60_000) },
