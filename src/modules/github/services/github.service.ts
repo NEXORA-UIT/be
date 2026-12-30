@@ -1,3 +1,4 @@
+import { runBoardTransaction } from '../../boards/services/board-transaction.service.js';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   GitActivityType,
@@ -25,10 +26,7 @@ const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const CARD_KEY_PATTERN = /\b[A-Z][A-Z0-9]*-\d+\b/g;
 
 export function webhookPublicUrl(env: NodeJS.ProcessEnv = process.env): string | null {
-  const base = (env.GITHUB_WEBHOOK_PUBLIC_URL?.trim() || env.API_PUBLIC_URL?.trim())?.replace(
-    /\/+$/,
-    '',
-  );
+  const base = env.GITHUB_WEBHOOK_PUBLIC_URL?.trim();
   if (!base) return null;
   try {
     const url = new URL(base);
@@ -385,36 +383,50 @@ export async function getCardGitActivity(userId: string, cardId: string) {
   return rows.map(serializeActivity);
 }
 
-async function moveCardToGroup(
+async function autoTransition(
   cardId: string,
   boardId: string,
-  group: ListStatusGroup,
+  event: 'opened' | 'merged',
   actorId: string,
 ) {
-  const list = await prisma.list.findFirst({
-    where: { boardId, statusGroup: group, archivedAt: null },
-    orderBy: { position: 'asc' },
-  });
-  if (!list) return false;
-  const last = await prisma.card.aggregate({
-    where: { listId: list.id, deletedAt: null },
-    _max: { position: true },
-  });
-  const currentCard = await prisma.card.findUnique({
-    where: { id: cardId },
-    select: { listId: true, updatedAt: true },
-  });
-  const nextUpdatedAt = new Date(Math.max(Date.now(), (currentCard?.updatedAt.getTime() ?? 0) + 1));
-  await prisma.$transaction([
-    prisma.card.update({
-      where: { id: cardId },
+  return runBoardTransaction(async (tx) => {
+    const currentCard = await tx.card.findFirst({
+      where: { id: cardId, boardId, deletedAt: null, archivedAt: null },
+      select: { listId: true, updatedAt: true, list: { select: { statusGroup: true } } },
+    });
+    if (!currentCard) return false;
+    const current = currentCard.list.statusGroup;
+    if (event === 'opened' && current !== ListStatusGroup.TODO) return false;
+    if (event === 'merged') {
+      if (current === ListStatusGroup.DONE) return false;
+      const blocker = await tx.cardDependency.findFirst({
+        where: {
+          cardId,
+          dependsOnCard: { deletedAt: null, list: { statusGroup: { not: ListStatusGroup.DONE } } },
+        },
+        select: { id: true },
+      });
+      if (blocker) return false;
+    }
+    const group = event === 'opened' ? ListStatusGroup.IN_PROGRESS : ListStatusGroup.DONE;
+    const list = await tx.list.findFirst({
+      where: { boardId, statusGroup: group, archivedAt: null },
+      orderBy: { position: 'asc' },
+    });
+    if (!list) return false;
+    const last = await tx.card.aggregate({
+      where: { listId: list.id, deletedAt: null },
+      _max: { position: true },
+    });
+    await tx.card.update({
+      where: { id: cardId, deletedAt: null },
       data: {
         listId: list.id,
         position: (last._max.position ?? 0) + 1024,
-        updatedAt: nextUpdatedAt,
+        updatedAt: new Date(Math.max(Date.now(), currentCard.updatedAt.getTime() + 1)),
       },
-    }),
-    prisma.activityLog.create({
+    });
+    await tx.activityLog.create({
       data: {
         boardId,
         cardId,
@@ -422,46 +434,14 @@ async function moveCardToGroup(
         action: 'CARD_MOVED',
         details: {
           source: 'GITHUB_WEBHOOK',
-          fromListId: currentCard?.listId ?? null,
+          fromListId: currentCard.listId,
           toListId: list.id,
           toStatusGroup: group,
         },
       },
-    }),
-  ]);
-  return true;
-}
-
-async function dependenciesSatisfied(cardId: string) {
-  const unmet = await prisma.cardDependency.count({
-    where: {
-      cardId,
-      dependsOnCard: { deletedAt: null, list: { statusGroup: { not: ListStatusGroup.DONE } } },
-    },
+    });
+    return true;
   });
-  return unmet === 0;
-}
-
-async function autoTransition(
-  cardId: string,
-  boardId: string,
-  event: 'opened' | 'merged',
-  actorId: string,
-) {
-  const card = await prisma.card.findUnique({
-    where: { id: cardId },
-    select: { list: { select: { statusGroup: true } } },
-  });
-  if (!card) return false;
-  const current = card.list.statusGroup;
-  if (event === 'opened' && current === ListStatusGroup.TODO) {
-    return moveCardToGroup(cardId, boardId, ListStatusGroup.IN_PROGRESS, actorId);
-  }
-  if (event === 'merged' && current !== ListStatusGroup.DONE) {
-    if (!(await dependenciesSatisfied(cardId))) return false;
-    return moveCardToGroup(cardId, boardId, ListStatusGroup.DONE, actorId);
-  }
-  return false;
 }
 
 type PushPayload = {
@@ -506,7 +486,7 @@ export async function handleWebhook(input: {
   if (!fullName) throw new AppError(400, 'VALIDATION_ERROR', 'Missing repository');
 
   const candidates = await prisma.gitHubConnection.findMany({
-    where: { repoFullName: { equals: fullName, mode: 'insensitive' } },
+    where: { repoFullName: { equals: fullName, mode: 'insensitive' }, webhookStatus: { not: 'REVOKED' } },
   });
   const verified = candidates.filter((c) => {
     try {

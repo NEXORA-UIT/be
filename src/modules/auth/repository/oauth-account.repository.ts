@@ -313,6 +313,10 @@ export const oauthAccountRepository = {
         throw authErrors.cannotUnlinkLastAuthMethod();
       }
 
+      await tx.gitHubConnection.updateMany({
+        where: { connectedBy: userId, accessTokenEncrypted: null },
+        data: { webhookStatus: 'REVOKED' },
+      });
       await tx.oAuthAccount.delete({ where: { id: githubAccount.id } });
       return { unlinked: true, provider: 'GITHUB' as const };
     });

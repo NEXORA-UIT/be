@@ -84,7 +84,13 @@ export async function completeGitHubOAuth(
   client: GitHubClient = githubOAuthClient,
 ) {
   const config = getGitHubConfig();
-  const state = await oauthStateRepository.consume(hashToken(input.loginToken));
+  const tokenHash = hashToken(input.loginToken);
+  const pending = await oauthStateRepository.peek(tokenHash);
+  if (!pending || pending.provider !== 'GITHUB') throw authErrors.invalidOAuthState();
+  if (pending.mode !== 'login' && (!input.currentUserId || pending.userId !== input.currentUserId)) {
+    throw authErrors.missingAccessToken();
+  }
+  const state = await oauthStateRepository.consume(tokenHash);
   if (!state || state.provider !== GITHUB_OAUTH.provider) {
     throw authErrors.invalidOAuthState();
   }

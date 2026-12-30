@@ -21,6 +21,11 @@ export const oauthStateRepository = {
     await redis.set(key, value, { EX: ttlSeconds });
   },
 
+  async peek(tokenHash: string): Promise<OAuthLoginState | null> {
+    const value = await redis.get(AUTH_CACHE_KEY.oauthLogin(tokenHash));
+    return value ? JSON.parse(value) : null;
+  },
+
   async consume(tokenHash: string) {
     const key = AUTH_CACHE_KEY.oauthLogin(tokenHash);
     const value = await redis.getDel(key);
