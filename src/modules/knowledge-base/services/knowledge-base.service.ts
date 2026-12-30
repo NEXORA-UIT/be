@@ -11,6 +11,7 @@ import {
 import { accessErrors } from '../../../shared/authorization/access.errors.js';
 import { AppError } from '../../../shared/errors/app.error.js';
 import {
+  AiServiceError,
   aiServiceClient,
   type AiAnswerResult,
   type AiServiceClient,
@@ -124,6 +125,56 @@ export async function requireActiveBoardReadAccess(userId: string, boardId: stri
   return access;
 }
 
+function mapIngestionError(error: unknown, documentId: string): AppError {
+  const rawMessage = sanitizeIngestionError(error);
+  const lower = rawMessage.toLowerCase();
+  const details = [{ documentId, status: DocumentStatus.FAILED }];
+
+  if (error instanceof AiServiceError) {
+    if (error.status === 409) {
+      return new AppError(409, 'DOCUMENT_PROCESSING_CONFLICT', rawMessage, details);
+    }
+    if (error.status === 415) {
+      return new AppError(415, 'UNSUPPORTED_MEDIA_TYPE', rawMessage, details);
+    }
+    if (error.status === 422) {
+      const code =
+        lower.includes('scanned') || lower.includes('no text') || lower.includes('empty text')
+          ? 'SCANNED_PDF_NO_TEXT'
+          : 'AI_EXTRACTION_FAILED';
+      return new AppError(422, code, rawMessage, details);
+    }
+    if (error.status === 503) {
+      return new AppError(503, 'AI_SERVICE_UNAVAILABLE', rawMessage, details);
+    }
+    if (error.status === 504) {
+      return new AppError(504, 'AI_SERVICE_TIMEOUT', rawMessage, details);
+    }
+    const status = error.status >= 400 && error.status < 600 ? error.status : 502;
+    return new AppError(status, 'AI_EXTRACTION_FAILED', rawMessage, details);
+  }
+
+  if (error instanceof AppError) {
+    return new AppError(error.status, error.code, rawMessage, details);
+  }
+
+  return new AppError(502, 'AI_EXTRACTION_FAILED', rawMessage, details);
+}
+
+async function queueOrDeleteObject(storage: ObjectStorage, storageKey: string): Promise<void> {
+  try {
+    await storage.delete(storageKey);
+  } catch {
+    await prisma.pendingObjectCleanup
+      .upsert({
+        where: { storageKey },
+        update: {},
+        create: { storageKey },
+      })
+      .catch(() => undefined);
+  }
+}
+
 export async function uploadKnowledgeDocument(
   userId: string,
   boardId: string,
@@ -133,6 +184,26 @@ export async function uploadKnowledgeDocument(
   const access = await requireBoardWriteAccess(userId, boardId);
   const validated = validateKnowledgeBaseFile(file.originalname, file.buffer);
   const checksum = createHash('sha256').update(file.buffer).digest('hex');
+
+  const existingDuplicate = await prisma.knowledgeDocument.findFirst({
+    where: { boardId, checksum, deletedAt: null },
+    select: { id: true, fileName: true, status: true },
+  });
+  if (existingDuplicate) {
+    throw new AppError(
+      409,
+      'DOCUMENT_DUPLICATE',
+      'A document with identical content already exists on this board',
+      [
+        {
+          existingDocumentId: existingDuplicate.id,
+          fileName: existingDuplicate.fileName,
+          status: existingDuplicate.status,
+        },
+      ],
+    );
+  }
+
   const documentId = randomUUID();
   const processingGeneration = randomUUID();
   const storageKey = buildKnowledgeDocumentStorageKey(
@@ -148,23 +219,49 @@ export async function uploadKnowledgeDocument(
     fileName: validated.fileName,
   });
 
-  const created = await prisma.knowledgeDocument.create({
-    data: {
-      id: documentId,
-      boardId,
-      uploadedBy: userId,
-      fileName: validated.fileName,
-      storageKey,
-      mimeType: validated.mimeType,
-      fileSize: BigInt(file.buffer.byteLength),
-      checksum,
-      status: DocumentStatus.PENDING,
-      processingGeneration,
-      chunkCount: 0,
-      metadata: {},
-    },
-    include: { uploader: { select: { fullName: true } } },
-  });
+  let created;
+  try {
+    created = await prisma.knowledgeDocument.create({
+      data: {
+        id: documentId,
+        boardId,
+        uploadedBy: userId,
+        fileName: validated.fileName,
+        storageKey,
+        mimeType: validated.mimeType,
+        fileSize: BigInt(file.buffer.byteLength),
+        checksum,
+        status: DocumentStatus.PENDING,
+        processingGeneration,
+        chunkCount: 0,
+        metadata: {},
+      },
+      include: { uploader: { select: { fullName: true } } },
+    });
+  } catch (dbError) {
+    await queueOrDeleteObject(deps.storage, storageKey);
+    if (dbError instanceof Prisma.PrismaClientKnownRequestError && dbError.code === 'P2002') {
+      const dup = await prisma.knowledgeDocument.findFirst({
+        where: { boardId, checksum, deletedAt: null },
+        select: { id: true, fileName: true, status: true },
+      });
+      throw new AppError(
+        409,
+        'DOCUMENT_DUPLICATE',
+        'A document with identical content already exists on this board',
+        dup
+          ? [
+              {
+                existingDocumentId: dup.id,
+                fileName: dup.fileName,
+                status: dup.status,
+              },
+            ]
+          : [],
+      );
+    }
+    throw dbError;
+  }
 
   try {
     const aiResult = await deps.aiClient.uploadDocument({
@@ -176,14 +273,32 @@ export async function uploadKnowledgeDocument(
       documentId,
       processingGeneration,
       storageKey,
+      reclaim: true,
     });
 
     const resolvedStatus =
       aiResult.status === DocumentStatus.READY ? DocumentStatus.READY : DocumentStatus.FAILED;
+    if (resolvedStatus !== DocumentStatus.READY) {
+      await prisma.knowledgeDocument.update({
+        where: { id: documentId },
+        data: {
+          status: DocumentStatus.FAILED,
+          chunkCount: Number.isFinite(aiResult.chunk_count)
+            ? aiResult.chunk_count
+            : created.chunkCount,
+          processingGeneration: aiResult.processing_generation ?? processingGeneration,
+          metadata: { errorMessage: 'Document extraction failed in AI service' },
+        },
+      });
+      throw new AppError(422, 'AI_EXTRACTION_FAILED', 'Document extraction failed in AI service', [
+        { documentId, status: DocumentStatus.FAILED },
+      ]);
+    }
+
     const updated = await prisma.knowledgeDocument.update({
       where: { id: documentId },
       data: {
-        status: resolvedStatus,
+        status: DocumentStatus.READY,
         chunkCount: Number.isFinite(aiResult.chunk_count)
           ? aiResult.chunk_count
           : created.chunkCount,
@@ -193,16 +308,24 @@ export async function uploadKnowledgeDocument(
     });
     return serializeDocument(updated);
   } catch (error) {
+    if (
+      error instanceof AppError &&
+      error.code === 'AI_EXTRACTION_FAILED' &&
+      error.status === 422 &&
+      Array.isArray(error.details) &&
+      error.details.length > 0
+    ) {
+      throw error;
+    }
     const errorMessage = sanitizeIngestionError(error);
-    const failed = await prisma.knowledgeDocument.update({
+    await prisma.knowledgeDocument.update({
       where: { id: documentId },
       data: {
         status: DocumentStatus.FAILED,
         metadata: { errorMessage },
       },
-      include: { uploader: { select: { fullName: true } } },
     });
-    return serializeDocument(failed);
+    throw mapIngestionError(error, documentId);
   }
 }
 
@@ -252,6 +375,24 @@ export async function retryKnowledgeDocument(
   }
   await requireBoardWriteAccess(userId, document.boardId);
 
+  if (document.status === DocumentStatus.READY) {
+    throw new AppError(
+      409,
+      'DOCUMENT_ALREADY_READY',
+      'Document is already ready and cannot be retried',
+    );
+  }
+  if (
+    document.status === DocumentStatus.PROCESSING &&
+    Date.now() - document.updatedAt.getTime() < 5 * 60_000
+  ) {
+    throw new AppError(
+      409,
+      'DOCUMENT_PROCESSING_CONFLICT',
+      'Document is currently processing; please wait before retrying',
+    );
+  }
+
   const nextGeneration = randomUUID();
   await prisma.knowledgeDocument.update({
     where: { id: document.id },
@@ -278,10 +419,27 @@ export async function retryKnowledgeDocument(
 
     const resolvedStatus =
       aiResult.status === DocumentStatus.READY ? DocumentStatus.READY : DocumentStatus.FAILED;
+    if (resolvedStatus !== DocumentStatus.READY) {
+      await prisma.knowledgeDocument.update({
+        where: { id: document.id },
+        data: {
+          status: DocumentStatus.FAILED,
+          chunkCount: Number.isFinite(aiResult.chunk_count)
+            ? aiResult.chunk_count
+            : document.chunkCount,
+          processingGeneration: aiResult.processing_generation ?? nextGeneration,
+          metadata: { errorMessage: 'Document extraction failed in AI service' },
+        },
+      });
+      throw new AppError(422, 'AI_EXTRACTION_FAILED', 'Document extraction failed in AI service', [
+        { documentId: document.id, status: DocumentStatus.FAILED },
+      ]);
+    }
+
     const updated = await prisma.knowledgeDocument.update({
       where: { id: document.id },
       data: {
-        status: resolvedStatus,
+        status: DocumentStatus.READY,
         chunkCount: Number.isFinite(aiResult.chunk_count)
           ? aiResult.chunk_count
           : document.chunkCount,
@@ -291,16 +449,24 @@ export async function retryKnowledgeDocument(
     });
     return serializeDocument(updated);
   } catch (error) {
+    if (
+      error instanceof AppError &&
+      error.code === 'AI_EXTRACTION_FAILED' &&
+      error.status === 422 &&
+      Array.isArray(error.details) &&
+      error.details.length > 0
+    ) {
+      throw error;
+    }
     const errorMessage = sanitizeIngestionError(error);
-    const failed = await prisma.knowledgeDocument.update({
+    await prisma.knowledgeDocument.update({
       where: { id: document.id },
       data: {
         status: DocumentStatus.FAILED,
         metadata: { errorMessage },
       },
-      include: { uploader: { select: { fullName: true } } },
     });
-    return serializeDocument(failed);
+    throw mapIngestionError(error, document.id);
   }
 }
 

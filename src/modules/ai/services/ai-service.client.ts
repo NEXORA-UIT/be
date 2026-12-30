@@ -241,7 +241,7 @@ export function createAiServiceClient(fetchImpl: typeof fetch = fetch): AiServic
       if (!response.ok) {
         const detail = await extractErrorDetail(response);
         const mappedStatus =
-          response.status === 422 || response.status === 429 || response.status === 503
+          (response.status >= 400 && response.status < 500) || response.status === 503
             ? response.status
             : 502;
         throw new AiServiceError(mappedStatus, 'AI_ANSWER_FAILED', detail, response.status);
