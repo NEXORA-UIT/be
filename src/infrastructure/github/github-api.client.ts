@@ -35,10 +35,23 @@ export function mapGitHubFailure(status: number): AppError {
   return new AppError(502, 'GITHUB_UNAVAILABLE', `GitHub API returned HTTP ${status}`);
 }
 
+export type GitHubPullRequestDiff = {
+  number: number;
+  title: string;
+  state: 'OPEN' | 'CLOSED' | 'MERGED';
+  url: string;
+  diff: string;
+};
+
 export interface GitHubApi {
   getRepo(token: string, fullName: string): Promise<GitHubRepoInfo>;
   listCommits(token: string, fullName: string, limit: number): Promise<GitHubCommit[]>;
   listPullRequests(token: string, fullName: string, limit: number): Promise<GitHubPullRequest[]>;
+  getPullRequestDiff(
+    token: string,
+    fullName: string,
+    pullNumber: number,
+  ): Promise<GitHubPullRequestDiff>;
   createWebhook(
     token: string,
     fullName: string,
@@ -139,6 +152,61 @@ export function createGitHubApi(fetchImpl: typeof fetch = fetch): GitHubApi {
         branchName: p.head?.ref ?? null,
         updatedAt: p.updated_at,
       }));
+    },
+    async getPullRequestDiff(token, fullName, pullNumber) {
+      const path = `/repos/${fullName}/pulls/${pullNumber}`;
+      const [meta, diffResponse] = await Promise.all([
+        call(token, path).then(
+          (response) =>
+            response.json() as Promise<{
+              number: number;
+              title: string;
+              html_url: string;
+              state: string;
+              merged_at: string | null;
+            }>,
+        ),
+        fetchImpl(`${GITHUB_API}${path}`, {
+          headers: {
+            Accept: 'application/vnd.github.diff',
+            Authorization: `Bearer ${token}`,
+            'X-GitHub-Api-Version': '2022-11-28',
+            'User-Agent': 'nexora-backend',
+          },
+          signal: AbortSignal.timeout(15_000),
+        }).catch(() => {
+          throw new AppError(504, 'GITHUB_UNAVAILABLE', 'Unable to reach GitHub API');
+        }),
+      ]);
+      if (!diffResponse.ok) throw mapGitHubFailure(diffResponse.status);
+      const reader = diffResponse.body?.getReader();
+      const decoder = new TextDecoder();
+      let remaining = 512 * 1024;
+      let diff = '';
+      if (reader) {
+        try {
+          while (remaining > 0) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            const chunk = value.subarray(0, remaining);
+            remaining -= chunk.byteLength;
+            diff += decoder.decode(chunk, { stream: true });
+          }
+          if (remaining === 0) await reader.cancel().catch(() => undefined);
+          diff += decoder.decode();
+        } catch {
+          throw new AppError(504, 'GITHUB_UNAVAILABLE', 'Unable to read GitHub pull request diff');
+        } finally {
+          reader.releaseLock();
+        }
+      }
+      return {
+        number: meta.number,
+        title: meta.title,
+        state: meta.merged_at ? 'MERGED' : meta.state === 'open' ? 'OPEN' : 'CLOSED',
+        url: meta.html_url,
+        diff,
+      };
     },
     async createWebhook(token, fullName, url, secret) {
       const r = (await (

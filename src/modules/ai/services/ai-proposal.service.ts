@@ -119,6 +119,40 @@ const linkDependenciesPayloadSchema = z
     message: 'Either { cardId, dependsOnCardIds } or { links } is required',
   });
 
+const updateCardPayloadSchema = z
+  .object({
+    cardId: uuid,
+    title: z.string().trim().min(1).max(200).optional(),
+    description: z.string().max(20_000).nullable().optional(),
+    priority: prioritySchema,
+    labelIds: z.array(uuid).max(50).optional(),
+    toggleTaskIds: z.array(uuid).min(1).max(50).optional(),
+    expectedUpdatedAt: z.string().datetime({ offset: true }).optional(),
+  })
+  .refine(
+    (data) =>
+      data.title !== undefined ||
+      data.description !== undefined ||
+      data.priority !== undefined ||
+      data.labelIds !== undefined ||
+      data.toggleTaskIds !== undefined,
+    { message: 'UPDATE_CARD requires at least one change' },
+  );
+
+const addCardCommentPayloadSchema = z.object({
+  cardId: uuid,
+  content: z.string().trim().min(1).max(10_000),
+});
+
+const createQuickNotePayloadSchema = z.object({
+  content: z.string().trim().min(1).max(20_000),
+});
+
+const archiveCardPayloadSchema = z.object({
+  cardId: uuid,
+  expectedUpdatedAt: z.string().datetime({ offset: true }).optional(),
+});
+
 export const decideProposalSchema = z.object({
   decision: z.enum(['APPROVE', 'REJECT']),
   editedPayload: z.record(z.string(), z.unknown()).optional(),
@@ -136,6 +170,10 @@ function parseActionPayload(actionType: AiActionType, raw: unknown) {
     [AiActionType.REASSIGN_CARD]: reassignCardPayloadSchema,
     [AiActionType.MOVE_CARD]: moveCardPayloadSchema,
     [AiActionType.LINK_DEPENDENCIES]: linkDependenciesPayloadSchema,
+    [AiActionType.UPDATE_CARD]: updateCardPayloadSchema,
+    [AiActionType.ADD_CARD_COMMENT]: addCardCommentPayloadSchema,
+    [AiActionType.CREATE_QUICK_NOTE]: createQuickNotePayloadSchema,
+    [AiActionType.ARCHIVE_CARD]: archiveCardPayloadSchema,
   };
   const result = schemas[actionType].safeParse(raw);
   if (!result.success) {
@@ -578,6 +616,17 @@ export async function decideProposal(
       );
     }
 
+    if (
+      existing.actionType === AiActionType.UPDATE_CARD ||
+      existing.actionType === AiActionType.ARCHIVE_CARD
+    ) {
+      const target = validated as z.infer<typeof archiveCardPayloadSchema>;
+      const expected =
+        target.expectedUpdatedAt ?? snapshots.find((s) => s.cardId === target.cardId)?.updatedAt;
+      if (!expected) throw new AppError(409, 'OCC_CONFLICT', 'A card version is required');
+      // Serialize decisions on the same version before reading or toggling any tasks.
+      await tx.$queryRaw`SELECT id FROM "Card" WHERE id = ${target.cardId}::uuid AND "boardId" = ${boardId}::uuid FOR UPDATE`;
+    }
     await verifyMultiCardOcc(tx, boardId, snapshots);
 
     let executionResult: Record<string, unknown> = {};
@@ -867,6 +916,191 @@ export async function decideProposal(
           linkedCount,
           skippedCount,
         };
+        break;
+      }
+      case AiActionType.UPDATE_CARD: {
+        const data = validated as z.infer<typeof updateCardPayloadSchema>;
+        const card = await tx.card.findFirst({
+          where: { id: data.cardId, boardId, deletedAt: null, archivedAt: null },
+          select: { id: true, cardKey: true, title: true, updatedAt: true },
+        });
+        if (!card) throw accessErrors.notFound('Card');
+        if (
+          data.expectedUpdatedAt &&
+          card.updatedAt.toISOString() !== new Date(data.expectedUpdatedAt).toISOString()
+        ) {
+          throw new AppError(
+            409,
+            'OCC_CONFLICT',
+            `Card ${card.id} has changed since this proposal was generated`,
+            { conflictedCardIds: [card.id] },
+          );
+        }
+
+        if (data.labelIds !== undefined) {
+          const uniqueLabelIds = [...new Set(data.labelIds)];
+          if (uniqueLabelIds.length > 0) {
+            const validLabels = await tx.label.count({
+              where: { id: { in: uniqueLabelIds }, boardId },
+            });
+            if (validLabels !== uniqueLabelIds.length) {
+              throw new AppError(400, 'VALIDATION_ERROR', 'All labelIds must belong to this board');
+            }
+          }
+          await tx.cardLabel.deleteMany({ where: { cardId: card.id } });
+          if (uniqueLabelIds.length > 0) {
+            await tx.cardLabel.createMany({
+              data: uniqueLabelIds.map((labelId) => ({ cardId: card.id, labelId })),
+              skipDuplicates: true,
+            });
+          }
+        }
+
+        const toggledTasks: Array<{ id: string; isCompleted: boolean }> = [];
+        if (data.toggleTaskIds?.length) {
+          const uniqueTaskIds = [...new Set(data.toggleTaskIds)];
+          const tasks = await tx.task.findMany({
+            where: { id: { in: uniqueTaskIds }, cardId: card.id },
+            select: { id: true, isCompleted: true },
+          });
+          if (tasks.length !== uniqueTaskIds.length) {
+            throw new AppError(404, 'NOT_FOUND', 'One or more tasks not found on this card');
+          }
+          for (const task of tasks) {
+            const updatedTask = await tx.task.update({
+              where: { id: task.id },
+              data: { isCompleted: !task.isCompleted },
+              select: { id: true, isCompleted: true },
+            });
+            toggledTasks.push(updatedTask);
+          }
+        }
+
+        const nextUpdatedAt = monotonicUpdatedAt(card.updatedAt);
+        const updatedCard = await tx.card.update({
+          where: { id: card.id },
+          data: {
+            ...(data.title !== undefined ? { title: data.title } : {}),
+            ...(data.description !== undefined ? { description: data.description } : {}),
+            ...(data.priority !== undefined ? { priority: data.priority } : {}),
+            updatedAt: nextUpdatedAt,
+          },
+          select: {
+            id: true,
+            cardKey: true,
+            title: true,
+            description: true,
+            priority: true,
+            updatedAt: true,
+          },
+        });
+        await tx.activityLog.create({
+          data: {
+            boardId,
+            cardId: card.id,
+            actorId: userId,
+            action: 'CARD_UPDATED',
+            details: { proposalId: existing.id },
+          },
+        });
+        logCardId = card.id;
+        executionResult = {
+          card: updatedCard,
+          ...(data.labelIds !== undefined ? { labelIds: [...new Set(data.labelIds)] } : {}),
+          ...(toggledTasks.length > 0 ? { toggledTasks } : {}),
+        };
+        break;
+      }
+      case AiActionType.ADD_CARD_COMMENT: {
+        const data = validated as z.infer<typeof addCardCommentPayloadSchema>;
+        const card = await tx.card.findFirst({
+          where: { id: data.cardId, boardId, deletedAt: null, archivedAt: null },
+          select: { id: true, cardKey: true, updatedAt: true },
+        });
+        if (!card) throw accessErrors.notFound('Card');
+
+        const comment = await tx.comment.create({
+          data: {
+            cardId: card.id,
+            userId,
+            content: data.content,
+            metadata: { createdViaAiProposalId: existing.id },
+          },
+          select: {
+            id: true,
+            cardId: true,
+            userId: true,
+            content: true,
+            metadata: true,
+            createdAt: true,
+          },
+        });
+        await tx.card.update({
+          where: { id: card.id },
+          data: { updatedAt: monotonicUpdatedAt(card.updatedAt) },
+        });
+        await tx.activityLog.create({
+          data: {
+            boardId,
+            cardId: card.id,
+            actorId: userId,
+            action: 'COMMENT_ADDED',
+            details: { commentId: comment.id, proposalId: existing.id },
+          },
+        });
+        logCardId = card.id;
+        executionResult = { comment };
+        break;
+      }
+      case AiActionType.CREATE_QUICK_NOTE: {
+        const data = validated as z.infer<typeof createQuickNotePayloadSchema>;
+        const note = await tx.quickNote.create({
+          data: {
+            userId: existing.requestedBy,
+            content: data.content,
+          },
+          select: { id: true, userId: true, content: true, createdAt: true, updatedAt: true },
+        });
+        executionResult = { quickNote: note, boardId };
+        break;
+      }
+      case AiActionType.ARCHIVE_CARD: {
+        const data = validated as z.infer<typeof archiveCardPayloadSchema>;
+        const card = await tx.card.findFirst({
+          where: { id: data.cardId, boardId, deletedAt: null, archivedAt: null },
+          select: { id: true, cardKey: true, updatedAt: true, archivedAt: true },
+        });
+        if (!card) throw accessErrors.notFound('Card');
+        if (
+          data.expectedUpdatedAt &&
+          card.updatedAt.toISOString() !== new Date(data.expectedUpdatedAt).toISOString()
+        ) {
+          throw new AppError(
+            409,
+            'OCC_CONFLICT',
+            `Card ${card.id} has changed since this proposal was generated`,
+            { conflictedCardIds: [card.id] },
+          );
+        }
+        const archivedCard = await tx.card.update({
+          where: { id: card.id },
+          data: {
+            archivedAt: card.archivedAt ?? now,
+            updatedAt: monotonicUpdatedAt(card.updatedAt),
+          },
+          select: { id: true, cardKey: true, archivedAt: true, updatedAt: true },
+        });
+        await tx.activityLog.create({
+          data: {
+            boardId,
+            cardId: card.id,
+            actorId: userId,
+            action: 'CARD_ARCHIVED',
+            details: { proposalId: existing.id },
+          },
+        });
+        logCardId = card.id;
+        executionResult = { card: archivedCard };
         break;
       }
     }
