@@ -367,11 +367,21 @@ export async function retryPendingObjectCleanups(
   let skippedReferenced = 0;
 
   for (const item of pending) {
-    const activeAttachment = await prisma.attachment.findFirst({
-      where: { storageKey: item.storageKey },
-      select: { id: true },
-    });
-    if (activeAttachment) {
+    const [activeAttachment, activeDocument, activeAvatar] = await Promise.all([
+      prisma.attachment.findFirst({
+        where: { storageKey: item.storageKey },
+        select: { id: true },
+      }),
+      prisma.knowledgeDocument.findFirst({
+        where: { storageKey: item.storageKey, deletedAt: null },
+        select: { id: true },
+      }),
+      prisma.user.findFirst({
+        where: { avatarUrl: `/api/v1/auth/avatars/${item.storageKey}` },
+        select: { id: true },
+      }),
+    ]);
+    if (activeAttachment || activeDocument || activeAvatar) {
       await prisma.pendingObjectCleanup.updateMany({
         where: { id: item.id },
         data: { nextAttemptAt: new Date(now.getTime() + 10 * 60_000) },

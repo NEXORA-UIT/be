@@ -1,4 +1,5 @@
-import { AiProposalStatus } from '@prisma/client';
+import { DOCUMENT_PROCESSING_TTL_MS } from '../modules/knowledge-base/services/knowledge-base.service.js';
+import { AiProposalStatus, DocumentStatus } from '@prisma/client';
 import { prisma } from '../infrastructure/database/prisma.js';
 import { retryPendingObjectCleanups } from '../modules/collaboration/services/collaboration.service.js';
 import { createDueSoonReminders } from '../modules/notifications/services/due-reminder.service.js';
@@ -106,6 +107,23 @@ export async function pruneRetentionLogs(
   };
 }
 
+export async function sweepStaleProcessingDocuments(now = new Date()) {
+  const staleCutoff = new Date(now.getTime() - DOCUMENT_PROCESSING_TTL_MS);
+  const swept = await prisma.knowledgeDocument.updateMany({
+    where: {
+      status: DocumentStatus.PROCESSING,
+      deletedAt: null,
+      updatedAt: { lt: staleCutoff },
+    },
+    data: {
+      status: DocumentStatus.FAILED,
+      processingToken: null,
+      metadata: { errorMessage: 'Document processing timed out after 10 minutes' },
+    },
+  });
+  return { sweptCount: swept.count };
+}
+
 export async function runScheduledJobs() {
   const results: Record<string, unknown> = {};
   let failed = false;
@@ -131,6 +149,14 @@ export async function runScheduledJobs() {
   } catch (error) {
     console.error('AI proposal expiry sweep could not run:', error);
     results.aiProposalExpiry = { error: 'EXECUTION_FAILED' };
+    failed = true;
+  }
+
+  try {
+    results.staleDocumentsSweep = await sweepStaleProcessingDocuments();
+  } catch (error) {
+    console.error('Stale document sweep could not run:', error);
+    results.staleDocumentsSweep = { error: 'EXECUTION_FAILED' };
     failed = true;
   }
 

@@ -11,6 +11,8 @@ import {
 import { issueTokens, logoutAll } from './token.service.js';
 import type { UpdateProfileDto } from '../dto/auth.schema.js';
 import { profile } from '../utils/user.mapper.js';
+import { LOCAL_AVATAR_PREFIX } from '../utils/avatar-storage.util.js';
+import { AppError } from '../../../shared/errors/app.error.js';
 
 const normalizeEmail = (email: string) => email.trim().toLowerCase();
 
@@ -44,6 +46,14 @@ export async function changePassword(userId: string, currentPassword: string, ne
 }
 
 export async function updateProfile(userId: string, input: UpdateProfileDto) {
+  const { avatarUrl, ...profileFields } = input;
+  if (avatarUrl?.startsWith(LOCAL_AVATAR_PREFIX)) {
+    const user = await userRepository.findProfileOrThrow(userId);
+    if (avatarUrl !== user.avatarUrl) {
+      throw new AppError(400, 'INVALID_AVATAR_URL', 'Hãy tải ảnh đại diện lên tài khoản của bạn');
+    }
+    return profile(await userRepository.updateProfile(userId, profileFields));
+  }
   const updatedUser = await userRepository.updateProfile(userId, input);
   return profile(updatedUser);
 }

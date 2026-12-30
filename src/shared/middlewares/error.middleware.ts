@@ -1,4 +1,5 @@
 import type { ErrorRequestHandler } from 'express';
+import multer from 'multer';
 import { AppError } from '../errors/app.error.js';
 import { ERROR_CODE } from '../errors/error-code.js';
 
@@ -18,6 +19,16 @@ export const errorMiddleware: ErrorRequestHandler = (error: unknown, _request, r
     code = error.code;
     message = error.message;
     details = error.details;
+  } else if (error instanceof multer.MulterError) {
+    if (error.code === 'LIMIT_FILE_SIZE') {
+      status = 413;
+      code = ERROR_CODE.payloadTooLarge;
+      message = 'Tệp tải lên vượt quá kích thước cho phép';
+    } else {
+      status = 400;
+      code = ERROR_CODE.validation;
+      message = error.message || 'Lỗi tải tệp lên';
+    }
   } else if (
     error instanceof SyntaxError &&
     'type' in error &&

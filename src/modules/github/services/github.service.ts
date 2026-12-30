@@ -21,9 +21,11 @@ import {
 import { accessErrors } from '../../../shared/authorization/access.errors.js';
 import { AppError } from '../../../shared/errors/app.error.js';
 import { decryptSecret, encryptSecret } from '../../../shared/utils/crypto.util.js';
+import { redactSecrets } from '../../knowledge-base/utils/secret-redaction.util.js';
 
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const CARD_KEY_PATTERN = /\b[A-Z][A-Z0-9]*-\d+\b/g;
+const MAX_PR_DIFF_CHARS = 24_000;
 
 export function webhookPublicUrl(env: NodeJS.ProcessEnv = process.env): string | null {
   const base = env.GITHUB_WEBHOOK_PUBLIC_URL?.trim();
@@ -667,13 +669,18 @@ export async function internalActivity(boardId: string, repo: string | undefined
     where: { connectionId: { in: connections.map((c) => c.id) } },
     orderBy: { occurredAt: 'desc' },
     take: limit,
-    include: { connection: { select: { repoFullName: true } } },
+    include: {
+      connection: { select: { repoFullName: true } },
+      card: { select: { id: true, cardKey: true } },
+    },
   });
   return {
     board_id: boardId,
     repository: repo ? (connections[0]?.repoFullName ?? null) : null,
     items: rows.map((a) => ({
       repository: a.connection.repoFullName,
+      card_id: a.card?.id ?? null,
+      card_key: a.card?.cardKey ?? null,
       kind: a.activityType === GitActivityType.COMMIT ? 'commit' : 'pull_request',
       identifier:
         a.activityType === GitActivityType.COMMIT
@@ -686,6 +693,52 @@ export async function internalActivity(boardId: string, repo: string | undefined
       url: a.url,
       timestamp: a.occurredAt.toISOString(),
     })),
+  };
+}
+
+export async function internalPullDiff(
+  boardId: string,
+  repo: string | undefined,
+  pullNumber: number,
+  api: GitHubApi = defaultGithubApi,
+) {
+  let connection: GitHubConnection | undefined;
+  if (repo) {
+    connection = await requireInternalConnection(boardId, repo);
+  } else {
+    const connections = await boardConnections(boardId);
+    if (!connections.length) throw accessErrors.notFound('GitHub connection');
+    const matched = await prisma.cardGitActivity.findFirst({
+      where: {
+        connectionId: { in: connections.map((c) => c.id) },
+        activityType: GitActivityType.PULL_REQUEST,
+        OR: [{ externalId: String(pullNumber) }, { externalId: { startsWith: `${pullNumber}#` } }],
+      },
+      select: { connectionId: true },
+    });
+    connection = connections.find((c) => c.id === matched?.connectionId) ?? connections[0];
+    if (!connection) throw accessErrors.notFound('GitHub connection');
+    if (connection.webhookStatus === 'REVOKED') {
+      throw new AppError(401, 'GITHUB_TOKEN_INVALID', 'GitHub integration was revoked');
+    }
+  }
+
+  const pr = await api.getPullRequestDiff(
+    await resolveToken(connection),
+    connection.repoFullName,
+    pullNumber,
+  );
+  const redacted = redactSecrets(pr.diff);
+  const truncated = redacted.length > MAX_PR_DIFF_CHARS;
+  return {
+    board_id: boardId,
+    repo: connection.repoFullName,
+    pull_number: pr.number,
+    title: redactSecrets(pr.title),
+    state: pr.state.toLowerCase(),
+    url: pr.url,
+    diff_text: truncated ? redacted.slice(0, MAX_PR_DIFF_CHARS) : redacted,
+    truncated,
   };
 }
 
