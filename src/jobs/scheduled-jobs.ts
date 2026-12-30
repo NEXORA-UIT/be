@@ -1,3 +1,4 @@
+import { DOCUMENT_PROCESSING_TTL_MS } from '../modules/knowledge-base/services/knowledge-base.service.js';
 import { AiProposalStatus, DocumentStatus } from '@prisma/client';
 import { prisma } from '../infrastructure/database/prisma.js';
 import { retryPendingObjectCleanups } from '../modules/collaboration/services/collaboration.service.js';
@@ -107,7 +108,7 @@ export async function pruneRetentionLogs(
 }
 
 export async function sweepStaleProcessingDocuments(now = new Date()) {
-  const staleCutoff = new Date(now.getTime() - 10 * 60 * 1000);
+  const staleCutoff = new Date(now.getTime() - DOCUMENT_PROCESSING_TTL_MS);
   const swept = await prisma.knowledgeDocument.updateMany({
     where: {
       status: DocumentStatus.PROCESSING,
@@ -116,6 +117,7 @@ export async function sweepStaleProcessingDocuments(now = new Date()) {
     },
     data: {
       status: DocumentStatus.FAILED,
+      processingToken: null,
       metadata: { errorMessage: 'Document processing timed out after 10 minutes' },
     },
   });

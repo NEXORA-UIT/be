@@ -332,6 +332,18 @@ describe('Issue #26: KB Upload Hardening', () => {
       const afterSweep = await prisma.knowledgeDocument.findUnique({ where: { id: failedDocId } });
       assert.equal(afterSweep?.status, DocumentStatus.FAILED);
 
+      mode = 'ready';
+      const retries = await Promise.allSettled(
+        [1, 2].map(() =>
+          retryKnowledgeDocument(owner.user.id, failedDocId, { storage: mem.storage, aiClient }),
+        ),
+      );
+      assert.equal(retries.filter((result) => result.status === 'fulfilled').length, 1);
+      const loser = retries.find((result) => result.status === 'rejected');
+      assert.equal(loser?.reason.status, 409);
+      const winner = await prisma.knowledgeDocument.findUniqueOrThrow({ where: { id: failedDocId } });
+      assert.equal(winner.status, DocumentStatus.READY);
+
       // 503 -> AI_SERVICE_UNAVAILABLE
       mode = '503';
       await assert.rejects(

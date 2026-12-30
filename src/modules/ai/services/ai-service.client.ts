@@ -100,7 +100,7 @@ async function extractErrorDetail(response: Response): Promise<string> {
     } catch {
       // Not JSON
     }
-    return text.slice(0, 300);
+    return `AI service returned HTTP ${response.status}`;
   } catch {
     return `AI service returned HTTP ${response.status}`;
   }

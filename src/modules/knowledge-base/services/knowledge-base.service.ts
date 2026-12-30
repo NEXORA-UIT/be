@@ -14,6 +14,7 @@ import {
   AiServiceError,
   aiServiceClient,
   type AiAnswerResult,
+  type AiDocumentUploadResult,
   type AiServiceClient,
 } from '../../ai/services/ai-service.client.js';
 import {
@@ -24,6 +25,8 @@ import { redactSecrets } from '../utils/secret-redaction.util.js';
 import { assertPromptSafe, scanOutputWithFirewall } from '../../ai/utils/prompt-firewall.util.js';
 
 const RAG_HISTORY_CONVERSATION_TITLE = '__KB_RAG_HISTORY__';
+export const DOCUMENT_PROCESSING_TTL_MS = 10 * 60_000;
+const DOCUMENT_EXTRACTION_FAILED = 'Document extraction failed';
 
 export interface KnowledgeDocumentDto {
   id: string;
@@ -104,15 +107,6 @@ function serializeDocument(
   };
 }
 
-function sanitizeIngestionError(error: unknown): string {
-  if (error instanceof AppError) {
-    return redactSecrets(error.message).slice(0, 500);
-  }
-  if (error instanceof Error) {
-    return redactSecrets(error.message).slice(0, 500);
-  }
-  return 'Document ingestion failed';
-}
 
 export async function requireActiveBoardReadAccess(userId: string, boardId: string) {
   const access = await requireBoardAccess(userId, boardId);
@@ -126,39 +120,93 @@ export async function requireActiveBoardReadAccess(userId: string, boardId: stri
 }
 
 function mapIngestionError(error: unknown, documentId: string): AppError {
-  const rawMessage = sanitizeIngestionError(error);
+  const rawMessage = error instanceof Error ? error.message : String(error);
+  console.warn('Knowledge ingestion failed', { documentId, error: redactSecrets(rawMessage).slice(0, 500) });
   const lower = rawMessage.toLowerCase();
   const details = [{ documentId, status: DocumentStatus.FAILED }];
 
   if (error instanceof AiServiceError) {
     if (error.status === 409) {
-      return new AppError(409, 'DOCUMENT_PROCESSING_CONFLICT', rawMessage, details);
+      return new AppError(409, 'DOCUMENT_PROCESSING_CONFLICT', 'Document processing is already in progress', details);
     }
     if (error.status === 415) {
-      return new AppError(415, 'UNSUPPORTED_MEDIA_TYPE', rawMessage, details);
+      return new AppError(415, 'UNSUPPORTED_MEDIA_TYPE', 'Document format is unsupported', details);
     }
     if (error.status === 422) {
       const code =
         lower.includes('scanned') || lower.includes('no text') || lower.includes('empty text')
           ? 'SCANNED_PDF_NO_TEXT'
           : 'AI_EXTRACTION_FAILED';
-      return new AppError(422, code, rawMessage, details);
+      const message = code === 'SCANNED_PDF_NO_TEXT'
+        ? 'The scanned PDF has no searchable text. Apply OCR and upload it again.'
+        : DOCUMENT_EXTRACTION_FAILED;
+      return new AppError(422, code, message, details);
     }
     if (error.status === 503) {
-      return new AppError(503, 'AI_SERVICE_UNAVAILABLE', rawMessage, details);
+      return new AppError(503, 'AI_SERVICE_UNAVAILABLE', 'Document processing service is temporarily unavailable', details);
     }
     if (error.status === 504) {
-      return new AppError(504, 'AI_SERVICE_TIMEOUT', rawMessage, details);
+      return new AppError(504, 'AI_SERVICE_TIMEOUT', 'Document processing timed out', details);
     }
     const status = error.status >= 400 && error.status < 600 ? error.status : 502;
-    return new AppError(status, 'AI_EXTRACTION_FAILED', rawMessage, details);
+    return new AppError(status, 'AI_EXTRACTION_FAILED', DOCUMENT_EXTRACTION_FAILED, details);
   }
 
-  if (error instanceof AppError) {
-    return new AppError(error.status, error.code, rawMessage, details);
+  return new AppError(502, 'AI_EXTRACTION_FAILED', DOCUMENT_EXTRACTION_FAILED, details);
+}
+
+async function completeDocumentIngestion(
+  document: { id: string; chunkCount: number },
+  generation: string,
+  ingest: () => Promise<AiDocumentUploadResult>,
+): Promise<KnowledgeDocumentDto> {
+  const where = { id: document.id, deletedAt: null, processingGeneration: generation };
+  let result: AiDocumentUploadResult;
+  try {
+    result = await ingest();
+  } catch (error) {
+    const mapped = mapIngestionError(error, document.id);
+    await prisma.knowledgeDocument.updateMany({
+      where: { ...where, status: { not: DocumentStatus.READY } },
+      data: {
+        status: DocumentStatus.FAILED,
+        processingToken: null,
+        metadata: { errorMessage: mapped.message },
+      },
+    });
+    throw mapped;
   }
 
-  return new AppError(502, 'AI_EXTRACTION_FAILED', rawMessage, details);
+  const chunkCount = Number.isFinite(result.chunk_count) ? result.chunk_count : document.chunkCount;
+  if (result.status !== DocumentStatus.READY) {
+    await prisma.knowledgeDocument.updateMany({
+      where: { ...where, status: { not: DocumentStatus.READY } },
+      data: {
+        status: DocumentStatus.FAILED,
+        processingToken: null,
+        chunkCount,
+        metadata: { errorMessage: DOCUMENT_EXTRACTION_FAILED },
+      },
+    });
+    throw new AppError(422, 'AI_EXTRACTION_FAILED', DOCUMENT_EXTRACTION_FAILED, [
+      { documentId: document.id, status: DocumentStatus.FAILED },
+    ]);
+  }
+
+  return prisma.$transaction(async (tx) => {
+    const ready = await tx.knowledgeDocument.updateMany({
+      where,
+      data: { status: DocumentStatus.READY, processingToken: null, chunkCount },
+    });
+    if (!ready.count) {
+      throw new AppError(409, 'DOCUMENT_PROCESSING_CONFLICT', 'Document processing has changed');
+    }
+    const updated = await tx.knowledgeDocument.findUniqueOrThrow({
+      where: { id: document.id },
+      include: { uploader: { select: { fullName: true } } },
+    });
+    return serializeDocument(updated);
+  });
 }
 
 async function queueOrDeleteObject(storage: ObjectStorage, storageKey: string): Promise<void> {
@@ -245,6 +293,7 @@ export async function uploadKnowledgeDocument(
         where: { boardId, checksum, deletedAt: null },
         select: { id: true, fileName: true, status: true },
       });
+      if (!dup) throw dbError;
       throw new AppError(
         409,
         'DOCUMENT_DUPLICATE',
@@ -263,8 +312,8 @@ export async function uploadKnowledgeDocument(
     throw dbError;
   }
 
-  try {
-    const aiResult = await deps.aiClient.uploadDocument({
+  return completeDocumentIngestion(created, processingGeneration, () =>
+    deps.aiClient.uploadDocument({
       file: file.buffer,
       fileName: validated.fileName,
       mimeType: validated.mimeType,
@@ -274,59 +323,8 @@ export async function uploadKnowledgeDocument(
       processingGeneration,
       storageKey,
       reclaim: true,
-    });
-
-    const resolvedStatus =
-      aiResult.status === DocumentStatus.READY ? DocumentStatus.READY : DocumentStatus.FAILED;
-    if (resolvedStatus !== DocumentStatus.READY) {
-      await prisma.knowledgeDocument.update({
-        where: { id: documentId },
-        data: {
-          status: DocumentStatus.FAILED,
-          chunkCount: Number.isFinite(aiResult.chunk_count)
-            ? aiResult.chunk_count
-            : created.chunkCount,
-          processingGeneration: aiResult.processing_generation ?? processingGeneration,
-          metadata: { errorMessage: 'Document extraction failed in AI service' },
-        },
-      });
-      throw new AppError(422, 'AI_EXTRACTION_FAILED', 'Document extraction failed in AI service', [
-        { documentId, status: DocumentStatus.FAILED },
-      ]);
-    }
-
-    const updated = await prisma.knowledgeDocument.update({
-      where: { id: documentId },
-      data: {
-        status: DocumentStatus.READY,
-        chunkCount: Number.isFinite(aiResult.chunk_count)
-          ? aiResult.chunk_count
-          : created.chunkCount,
-        processingGeneration: aiResult.processing_generation ?? processingGeneration,
-      },
-      include: { uploader: { select: { fullName: true } } },
-    });
-    return serializeDocument(updated);
-  } catch (error) {
-    if (
-      error instanceof AppError &&
-      error.code === 'AI_EXTRACTION_FAILED' &&
-      error.status === 422 &&
-      Array.isArray(error.details) &&
-      error.details.length > 0
-    ) {
-      throw error;
-    }
-    const errorMessage = sanitizeIngestionError(error);
-    await prisma.knowledgeDocument.update({
-      where: { id: documentId },
-      data: {
-        status: DocumentStatus.FAILED,
-        metadata: { errorMessage },
-      },
-    });
-    throw mapIngestionError(error, documentId);
-  }
+    }),
+  );
 }
 
 export async function listKnowledgeDocuments(
@@ -382,30 +380,35 @@ export async function retryKnowledgeDocument(
       'Document is already ready and cannot be retried',
     );
   }
-  if (
-    document.status === DocumentStatus.PROCESSING &&
-    Date.now() - document.updatedAt.getTime() < 5 * 60_000
-  ) {
-    throw new AppError(
-      409,
-      'DOCUMENT_PROCESSING_CONFLICT',
-      'Document is currently processing; please wait before retrying',
-    );
-  }
-
   const nextGeneration = randomUUID();
-  await prisma.knowledgeDocument.update({
-    where: { id: document.id },
+  const staleCutoff = new Date(Date.now() - DOCUMENT_PROCESSING_TTL_MS);
+  const claim = await prisma.knowledgeDocument.updateMany({
+    where: {
+      id: document.id,
+      deletedAt: null,
+      OR: [
+        { status: { notIn: [DocumentStatus.READY, DocumentStatus.PROCESSING] } },
+        { status: DocumentStatus.PROCESSING, updatedAt: { lt: staleCutoff } },
+      ],
+    },
     data: {
       status: DocumentStatus.PROCESSING,
       processingGeneration: nextGeneration,
+      processingToken: null,
       metadata: {},
     },
   });
+  if (!claim.count) {
+    throw new AppError(
+      409,
+      'DOCUMENT_PROCESSING_CONFLICT',
+      'Document processing has changed; please refresh before retrying',
+    );
+  }
 
-  try {
+  return completeDocumentIngestion(document, nextGeneration, async () => {
     const content = await deps.storage.get(document.storageKey);
-    const aiResult = await deps.aiClient.uploadDocument({
+    return deps.aiClient.uploadDocument({
       file: content,
       fileName: document.fileName,
       mimeType: document.mimeType,
@@ -416,58 +419,7 @@ export async function retryKnowledgeDocument(
       storageKey: document.storageKey,
       reclaim: true,
     });
-
-    const resolvedStatus =
-      aiResult.status === DocumentStatus.READY ? DocumentStatus.READY : DocumentStatus.FAILED;
-    if (resolvedStatus !== DocumentStatus.READY) {
-      await prisma.knowledgeDocument.update({
-        where: { id: document.id },
-        data: {
-          status: DocumentStatus.FAILED,
-          chunkCount: Number.isFinite(aiResult.chunk_count)
-            ? aiResult.chunk_count
-            : document.chunkCount,
-          processingGeneration: aiResult.processing_generation ?? nextGeneration,
-          metadata: { errorMessage: 'Document extraction failed in AI service' },
-        },
-      });
-      throw new AppError(422, 'AI_EXTRACTION_FAILED', 'Document extraction failed in AI service', [
-        { documentId: document.id, status: DocumentStatus.FAILED },
-      ]);
-    }
-
-    const updated = await prisma.knowledgeDocument.update({
-      where: { id: document.id },
-      data: {
-        status: DocumentStatus.READY,
-        chunkCount: Number.isFinite(aiResult.chunk_count)
-          ? aiResult.chunk_count
-          : document.chunkCount,
-        processingGeneration: aiResult.processing_generation ?? nextGeneration,
-      },
-      include: { uploader: { select: { fullName: true } } },
-    });
-    return serializeDocument(updated);
-  } catch (error) {
-    if (
-      error instanceof AppError &&
-      error.code === 'AI_EXTRACTION_FAILED' &&
-      error.status === 422 &&
-      Array.isArray(error.details) &&
-      error.details.length > 0
-    ) {
-      throw error;
-    }
-    const errorMessage = sanitizeIngestionError(error);
-    await prisma.knowledgeDocument.update({
-      where: { id: document.id },
-      data: {
-        status: DocumentStatus.FAILED,
-        metadata: { errorMessage },
-      },
-    });
-    throw mapIngestionError(error, document.id);
-  }
+  });
 }
 
 export async function deleteKnowledgeDocument(
