@@ -5,6 +5,7 @@ import { authConfig } from '../../../config/auth.config.js';
 import { attachmentStorage } from '../../../infrastructure/storage/attachment-storage.js';
 import { assertValidAttachmentStorageKey } from '../../../infrastructure/storage/object-storage.js';
 import { AppError } from '../../../shared/errors/app.error.js';
+import { oauthAccountRepository } from '../repository/oauth-account.repository.js';
 import { userRepository } from '../repository/user.repository.js';
 import { profile } from '../utils/user.mapper.js';
 import type {
@@ -123,8 +124,15 @@ export async function logoutAllController(request: Request, response: Response) 
   response.status(200).json({ success: true, data: {} });
 }
 
-export function getCurrentUserController(request: Request, response: Response) {
-  response.status(200).json({ success: true, data: request.user });
+export async function getCurrentUserController(request: Request, response: Response) {
+  const oauthAccounts = await oauthAccountRepository.getOAuthAccountsSummary(request.auth.userId);
+  response.status(200).json({
+    success: true,
+    data: {
+      ...request.user,
+      oauthAccounts,
+    },
+  });
 }
 
 export async function updateCurrentUserController(request: Request, response: Response) {

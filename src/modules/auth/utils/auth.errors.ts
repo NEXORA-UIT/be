@@ -50,8 +50,8 @@ export const authErrors = {
       'OAuth login token không hợp lệ hoặc đã hết hạn',
     );
   },
-  oauthEmailNotVerified() {
-    return new AppError(401, 'OAUTH_EMAIL_NOT_VERIFIED', 'Google chưa xác minh email này');
+  oauthEmailNotVerified(provider = 'Google') {
+    return new AppError(401, 'OAUTH_EMAIL_NOT_VERIFIED', `${provider} chưa xác minh email này`);
   },
   googleAuthenticationFailed() {
     return new AppError(401, 'GOOGLE_AUTHENTICATION_FAILED', 'Không thể xác thực với Google');
@@ -64,5 +64,15 @@ export const authErrors = {
   },
   githubOAuthNotConfigured() {
     return new AppError(503, 'OAUTH_NOT_CONFIGURED', 'GitHub OAuth chưa được cấu hình');
+  },
+  cannotUnlinkLastAuthMethod() {
+    return new AppError(
+      400,
+      'CANNOT_UNLINK_LAST_AUTH_METHOD',
+      'Không thể hủy liên kết phương thức đăng nhập duy nhất',
+    );
+  },
+  oauthAccountNotLinked(provider = 'GitHub') {
+    return new AppError(404, 'OAUTH_ACCOUNT_NOT_FOUND', `Chưa liên kết tài khoản ${provider}`);
   },
 };

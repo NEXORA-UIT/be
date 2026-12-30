@@ -33,14 +33,14 @@ function getGitHubConfig() {
 
 export async function startGitHubOAuth(
   input: {
-    mode: 'login' | 'connect_repo';
+    mode: 'login' | 'connect_repo' | 'link_account';
     userId?: string;
     boardId?: string;
     returnTo?: string;
   },
   client: GitHubClient = githubOAuthClient,
 ) {
-  if (input.mode === 'connect_repo' && !input.userId) {
+  if ((input.mode === 'connect_repo' || input.mode === 'link_account') && !input.userId) {
     throw authErrors.missingAccessToken();
   }
 
@@ -89,7 +89,7 @@ export async function completeGitHubOAuth(
     throw authErrors.invalidOAuthState();
   }
 
-  if (state.mode === 'connect_repo') {
+  if (state.mode === 'connect_repo' || state.mode === 'link_account') {
     if (!input.currentUserId || input.currentUserId !== state.userId) {
       throw authErrors.missingAccessToken();
     }
@@ -118,7 +118,7 @@ export async function completeGitHubOAuth(
           state.mode === 'connect_repo' ? GITHUB_OAUTH.connectRepoScopes : GITHUB_OAUTH.loginScopes,
         );
 
-  if (state.mode === 'connect_repo') {
+  if (state.mode === 'connect_repo' || state.mode === 'link_account') {
     await oauthAccountRepository.linkGitHubRepoAccount(
       state.userId!,
       {
@@ -133,7 +133,7 @@ export async function completeGitHubOAuth(
     );
 
     return {
-      mode: 'connect_repo' as const,
+      mode: state.mode,
       connected: true,
       providerUsername: profile.username,
       scopes: effectiveScopes,
@@ -143,7 +143,7 @@ export async function completeGitHubOAuth(
   }
 
   if (!profile.email || !profile.emailVerified) {
-    throw authErrors.oauthEmailNotVerified();
+    throw authErrors.oauthEmailNotVerified('GitHub');
   }
 
   const user = await oauthAccountRepository.resolveGitHubLogin(
@@ -166,4 +166,8 @@ export async function completeGitHubOAuth(
     mode: 'login' as const,
     ...tokens,
   };
+}
+
+export async function unlinkGitHubAccount(userId: string) {
+  return oauthAccountRepository.unlinkGitHubAccount(userId);
 }

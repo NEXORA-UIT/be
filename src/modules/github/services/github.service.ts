@@ -25,13 +25,33 @@ const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const CARD_KEY_PATTERN = /\b[A-Z][A-Z0-9]*-\d+\b/g;
 
 export function webhookPublicUrl(env: NodeJS.ProcessEnv = process.env): string | null {
-  const base = env.GITHUB_WEBHOOK_PUBLIC_URL?.trim().replace(/\/+$/, '');
+  const base = (env.GITHUB_WEBHOOK_PUBLIC_URL?.trim() || env.API_PUBLIC_URL?.trim())?.replace(
+    /\/+$/,
+    '',
+  );
   if (!base) return null;
   try {
     const url = new URL(base);
     if (url.protocol !== 'https:') return null;
     if (['localhost', '127.0.0.1', '::1', '[::1]'].includes(url.hostname)) return null;
     return `${base}/api/v1/github/webhooks`;
+  } catch {
+    return null;
+  }
+}
+
+export function webhookDisplayUrl(
+  env: NodeJS.ProcessEnv = process.env,
+  requestOrigin?: string,
+): string | null {
+  const publicUrl = webhookPublicUrl(env);
+  if (publicUrl) return publicUrl;
+  const fallbackBase = (env.API_PUBLIC_URL?.trim() || requestOrigin?.trim())?.replace(/\/+$/, '');
+  if (!fallbackBase) return null;
+  try {
+    const url = new URL(fallbackBase);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    return `${fallbackBase}/api/v1/github/webhooks`;
   } catch {
     return null;
   }
@@ -58,7 +78,10 @@ export function extractCardKeys(...texts: Array<string | null | undefined>): str
   return [...found];
 }
 
-export function serializeConnection(connection: GitHubConnection & { hasOAuth?: boolean }) {
+export function serializeConnection(
+  connection: GitHubConnection & { hasOAuth?: boolean },
+  requestOrigin?: string,
+) {
   return {
     id: connection.id,
     boardId: connection.boardId,
@@ -66,7 +89,7 @@ export function serializeConnection(connection: GitHubConnection & { hasOAuth?: 
     repoName: connection.repoName,
     repoFullName: connection.repoFullName,
     defaultBranch: connection.defaultBranch,
-    webhookUrl: webhookPublicUrl(),
+    webhookUrl: webhookDisplayUrl(process.env, requestOrigin),
     webhookStatus: connection.webhookStatus,
     authMode: connection.accessTokenEncrypted ? 'PAT' : 'OAUTH',
     hasToken: Boolean(connection.accessTokenEncrypted) || Boolean(connection.hasOAuth),
@@ -148,8 +171,8 @@ async function upsertActivity(connection: GitHubConnection, input: ActivityInput
   const cards = await boardCardsByKey(connection.boardId, extractCardKeys(input.text));
   const targets: Array<{ id: string | null }> = cards.length ? cards : [{ id: null }];
   const saved: Array<{ activity: CardGitActivity; cardId: string | null }> = [];
-  for (const [index, card] of targets.entries()) {
-    const externalId = index === 0 ? input.externalId : `${input.externalId}#${card.id}`;
+  for (const card of targets) {
+    const externalId = card.id ? `${input.externalId}#${card.id}` : input.externalId;
     const data = {
       cardId: card.id,
       title: input.title.slice(0, 500),
@@ -176,13 +199,13 @@ async function upsertActivity(connection: GitHubConnection, input: ActivityInput
   return saved;
 }
 
-export async function listConnections(userId: string, boardId: string) {
+export async function listConnections(userId: string, boardId: string, requestOrigin?: string) {
   await requireBoardAccess(userId, boardId);
   const rows = await prisma.gitHubConnection.findMany({
     where: { boardId },
     orderBy: { createdAt: 'asc' },
   });
-  return rows.map((row) => serializeConnection(row));
+  return rows.map((row) => serializeConnection(row, requestOrigin));
 }
 
 export async function createConnection(
@@ -190,6 +213,7 @@ export async function createConnection(
   boardId: string,
   input: { repoFullName: string; personalAccessToken?: string; webhookSecret?: string },
   api: GitHubApi = defaultGithubApi,
+  requestOrigin?: string,
 ) {
   await requireBoardWriteAccess(userId, boardId);
   const fullName = input.repoFullName.trim().replace(/^https:\/\/github\.com\//, '');
@@ -249,7 +273,7 @@ export async function createConnection(
       webhookStatus,
     },
   });
-  return serializeConnection(created);
+  return serializeConnection(created, requestOrigin);
 }
 
 async function loadConnection(
@@ -366,7 +390,12 @@ export async function getCardGitActivity(userId: string, cardId: string) {
   return rows.map(serializeActivity);
 }
 
-async function moveCardToGroup(cardId: string, boardId: string, group: ListStatusGroup) {
+async function moveCardToGroup(
+  cardId: string,
+  boardId: string,
+  group: ListStatusGroup,
+  actorId: string,
+) {
   const list = await prisma.list.findFirst({
     where: { boardId, statusGroup: group, archivedAt: null },
     orderBy: { position: 'asc' },
@@ -376,10 +405,35 @@ async function moveCardToGroup(cardId: string, boardId: string, group: ListStatu
     where: { listId: list.id, deletedAt: null },
     _max: { position: true },
   });
-  await prisma.card.update({
+  const currentCard = await prisma.card.findUnique({
     where: { id: cardId },
-    data: { listId: list.id, position: (last._max.position ?? 0) + 1024 },
+    select: { listId: true, updatedAt: true },
   });
+  const nextUpdatedAt = new Date(Math.max(Date.now(), (currentCard?.updatedAt.getTime() ?? 0) + 1));
+  await prisma.$transaction([
+    prisma.card.update({
+      where: { id: cardId },
+      data: {
+        listId: list.id,
+        position: (last._max.position ?? 0) + 1024,
+        updatedAt: nextUpdatedAt,
+      },
+    }),
+    prisma.activityLog.create({
+      data: {
+        boardId,
+        cardId,
+        actorId,
+        action: 'CARD_MOVED',
+        details: {
+          source: 'GITHUB_WEBHOOK',
+          fromListId: currentCard?.listId ?? null,
+          toListId: list.id,
+          toStatusGroup: group,
+        },
+      },
+    }),
+  ]);
   return true;
 }
 
@@ -393,7 +447,12 @@ async function dependenciesSatisfied(cardId: string) {
   return unmet === 0;
 }
 
-async function autoTransition(cardId: string, boardId: string, event: 'opened' | 'merged') {
+async function autoTransition(
+  cardId: string,
+  boardId: string,
+  event: 'opened' | 'merged',
+  actorId: string,
+) {
   const card = await prisma.card.findUnique({
     where: { id: cardId },
     select: { list: { select: { statusGroup: true } } },
@@ -401,11 +460,11 @@ async function autoTransition(cardId: string, boardId: string, event: 'opened' |
   if (!card) return false;
   const current = card.list.statusGroup;
   if (event === 'opened' && current === ListStatusGroup.TODO) {
-    return moveCardToGroup(cardId, boardId, ListStatusGroup.IN_PROGRESS);
+    return moveCardToGroup(cardId, boardId, ListStatusGroup.IN_PROGRESS, actorId);
   }
   if (event === 'merged' && current !== ListStatusGroup.DONE) {
     if (!(await dependenciesSatisfied(cardId))) return false;
-    return moveCardToGroup(cardId, boardId, ListStatusGroup.DONE);
+    return moveCardToGroup(cardId, boardId, ListStatusGroup.DONE, actorId);
   }
   return false;
 }
@@ -510,7 +569,12 @@ export async function handleWebhook(input: {
             : null;
       if (transition) {
         for (const { cardId } of saved) {
-          if (cardId && (await autoTransition(cardId, connection.boardId, transition))) moved++;
+          if (
+            cardId &&
+            (await autoTransition(cardId, connection.boardId, transition, connection.connectedBy))
+          ) {
+            moved++;
+          }
         }
       }
     }

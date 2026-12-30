@@ -4,9 +4,10 @@ import { validateBody } from '../../../shared/middlewares/validate-body.middlewa
 import {
   handleGitHubOAuthCallbackController,
   startGitHubOAuthController,
+  unlinkGitHubOAuthController,
 } from '../controllers/github-oauth.controller.js';
 import { githubOAuthCallbackSchema, githubOAuthStartSchema } from '../dto/github-oauth.schema.js';
-import { optionalAuth } from '../middlewares/require-auth.middleware.js';
+import { optionalAuth, requireAuth } from '../middlewares/require-auth.middleware.js';
 import { AUTH_ROUTE } from '../utils/auth.constants.js';
 
 export const githubOAuthRouter = Router();
@@ -24,3 +25,4 @@ githubOAuthRouter.post(
   validateBody(githubOAuthCallbackSchema),
   handleGitHubOAuthCallbackController,
 );
+githubOAuthRouter.delete('/', requireAuth, unlinkGitHubOAuthController);

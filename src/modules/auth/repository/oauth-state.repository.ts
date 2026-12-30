@@ -8,7 +8,7 @@ export type OAuthLoginState =
     }
   | {
       provider: 'GITHUB';
-      mode: 'login' | 'connect_repo';
+      mode: 'login' | 'connect_repo' | 'link_account';
       userId?: string;
       boardId?: string;
       returnTo?: string;

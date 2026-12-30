@@ -66,7 +66,11 @@ githubRouter.get(
   wrap(async (request, response) => {
     response.json({
       success: true,
-      data: await listConnections(request.auth.userId, id(request, 'boardId')),
+      data: await listConnections(
+        request.auth.userId,
+        id(request, 'boardId'),
+        `${request.protocol}://${request.get('host')}`,
+      ),
     });
   }),
 );
@@ -79,7 +83,13 @@ githubRouter.post(
     if (!parsed.success) {
       throw new AppError(400, 'VALIDATION_ERROR', 'Invalid GitHub connection payload');
     }
-    const data = await createConnection(request.auth.userId, id(request, 'boardId'), parsed.data);
+    const data = await createConnection(
+      request.auth.userId,
+      id(request, 'boardId'),
+      parsed.data,
+      undefined,
+      `${request.protocol}://${request.get('host')}`,
+    );
     response.status(201).json({ success: true, data });
   }),
 );
