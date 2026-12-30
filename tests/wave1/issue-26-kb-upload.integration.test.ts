@@ -1,20 +1,8 @@
 import 'dotenv/config';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import type { Server } from 'node:http';
-import { after, before, describe, it } from 'node:test';
-import express from 'express';
-import {
-  AiActionType,
-  AiMessageRole,
-  AiProposalStatus,
-  BoardRole,
-  DocumentStatus,
-  ListStatusGroup,
-  UserStatus,
-  WorkspaceRole,
-} from '@prisma/client';
-import { app as mainApp } from '../../src/app.js';
+import { after, describe, it } from 'node:test';
+import { BoardRole, DocumentStatus, UserStatus, WorkspaceRole } from '@prisma/client';
 import { prisma } from '../../src/infrastructure/database/prisma.js';
 import {
   assertValidAttachmentStorageKey,
@@ -23,33 +11,21 @@ import {
 import { attachmentStorage } from '../../src/infrastructure/storage/attachment-storage.js';
 import { sweepStaleProcessingDocuments } from '../../src/jobs/scheduled-jobs.js';
 import {
-  createDlpStreamRedactor,
-  deleteConversation,
-  getConversation,
-  streamAgentChat,
-} from '../../src/modules/ai/services/ai-agent.service.js';
-import { decideProposal } from '../../src/modules/ai/services/ai-proposal.service.js';
-import {
   AiServiceError,
   createAiServiceClient,
 } from '../../src/modules/ai/services/ai-service.client.js';
-import { aiRouter } from '../../src/modules/ai/routes/index.js';
 import { issueTokens } from '../../src/modules/auth/services/token.service.js';
 import {
   createBoard,
   deleteArchivedBoard,
 } from '../../src/modules/boards/services/board.service.js';
-import { archiveList } from '../../src/modules/boards/services/list.service.js';
 import { retryPendingObjectCleanups } from '../../src/modules/collaboration/services/collaboration.service.js';
 import {
-  executeRagQuery,
   retryKnowledgeDocument,
   uploadKnowledgeDocument,
 } from '../../src/modules/knowledge-base/services/knowledge-base.service.js';
 import { validateKnowledgeBaseFile } from '../../src/modules/knowledge-base/utils/document-file.util.js';
-import { assertCardCanEnterDone } from '../../src/modules/planning/dependencies/dependency.service.js';
 import { createWorkspace } from '../../src/modules/workspaces/services/workspace.service.js';
-import { errorMiddleware } from '../../src/shared/middlewares/error.middleware.js';
 
 function createMemoryStorage() {
   const store = new Map<string, Buffer>();
@@ -70,49 +46,6 @@ function createMemoryStorage() {
     },
   };
   return { storage, store, deletedKeys };
-}
-
-function createFakeResponse() {
-  const headers = new Map<string, string>();
-  const chunks: string[] = [];
-  let statusCode = 200;
-  let writableEnded = false;
-  const res = {
-    status(code: number) {
-      statusCode = code;
-      return res;
-    },
-    setHeader(name: string, value: string) {
-      headers.set(name.toLowerCase(), value);
-      return res;
-    },
-    flushHeaders() {},
-    write(chunk: string) {
-      chunks.push(chunk);
-      return true;
-    },
-    end(chunk?: string) {
-      if (chunk) chunks.push(chunk);
-      writableEnded = true;
-      return res;
-    },
-    on() {
-      return res;
-    },
-    get writableEnded() {
-      return writableEnded;
-    },
-    get statusCode() {
-      return statusCode;
-    },
-    get headers() {
-      return headers;
-    },
-    get body() {
-      return chunks.join('');
-    },
-  };
-  return res;
 }
 
 describe('Issue #26: KB Upload Hardening', () => {
@@ -341,7 +274,9 @@ describe('Issue #26: KB Upload Hardening', () => {
       assert.equal(retries.filter((result) => result.status === 'fulfilled').length, 1);
       const loser = retries.find((result) => result.status === 'rejected');
       assert.equal(loser?.reason.status, 409);
-      const winner = await prisma.knowledgeDocument.findUniqueOrThrow({ where: { id: failedDocId } });
+      const winner = await prisma.knowledgeDocument.findUniqueOrThrow({
+        where: { id: failedDocId },
+      });
       assert.equal(winner.status, DocumentStatus.READY);
 
       // 503 -> AI_SERVICE_UNAVAILABLE

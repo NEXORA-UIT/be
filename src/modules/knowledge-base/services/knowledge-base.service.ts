@@ -289,6 +289,12 @@ export async function uploadKnowledgeDocument(
   } catch (dbError) {
     await queueOrDeleteObject(deps.storage, storageKey);
     if (dbError instanceof Prisma.PrismaClientKnownRequestError && dbError.code === 'P2002') {
+      const target = dbError.meta?.target;
+      const checksumConflict =
+        target === 'uk_documents_board_checksum_active' ||
+        (Array.isArray(target) && target.length === 2 &&
+          (target.includes('board_id') || target.includes('boardId')) && target.includes('checksum'));
+      if (!checksumConflict) throw dbError;
       const dup = await prisma.knowledgeDocument.findFirst({
         where: { boardId, checksum, deletedAt: null },
         select: { id: true, fileName: true, status: true },
