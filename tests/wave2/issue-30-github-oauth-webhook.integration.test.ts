@@ -384,6 +384,17 @@ describe('Issue #30: GitHub OAuth & Webhook Hygiene', () => {
       assert.equal(acctAfterLink.scopes, 'repo admin:repo_hook');
       assert.equal(decryptSecret(acctAfterLink.accessTokenEncrypted!), 'gho_elevated_repo_token');
 
+      await assert.rejects(
+        oauthAccountRepository.linkGitHubRepoAccount(
+          memberUser.id,
+          { providerAccountId: randomUUID(), username: 'other', email: memberUser.email, fullName: 'Other', avatarUrl: null },
+          linkAccountToken,
+          'read:user',
+        ),
+        { status: 409, code: 'OAUTH_ACCOUNT_CONFLICT' },
+      );
+      assert.deepEqual(await prisma.oAuthAccount.findUniqueOrThrow({ where: { id: acctAfterLink.id } }), acctAfterLink);
+
       // Different providerAccountId for same email -> 409 OAUTH_ACCOUNT_CONFLICT
       await assert.rejects(
         () =>
@@ -446,9 +457,10 @@ describe('Issue #30: GitHub OAuth & Webhook Hygiene', () => {
         webhookDisplayUrl({ API_PUBLIC_URL: 'https://api.nexora.test/' }),
         'https://api.nexora.test/api/v1/github/webhooks',
       );
+      assert.equal(webhookDisplayUrl({}), null);
       assert.equal(
-        webhookDisplayUrl({}, 'http://localhost:4000'),
-        'http://localhost:4000/api/v1/github/webhooks',
+        webhookDisplayUrl({ API_PUBLIC_URL: 'https://api.nexora.test/api/v1' }),
+        'https://api.nexora.test/api/v1/github/webhooks',
       );
 
       // Reset cardA1 to TODO for webhook move test

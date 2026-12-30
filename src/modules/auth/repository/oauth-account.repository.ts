@@ -128,7 +128,7 @@ export const oauthAccountRepository = {
       include: accountWithUser,
     });
     if (existing) {
-      const preserveElevatedToken = hasGitHubRepoScope(existing.scopes);
+      const preserveElevatedToken = Boolean(existing.accessTokenEncrypted) && hasGitHubRepoScope(existing.scopes) && !hasGitHubRepoScope(scopes);
       await prisma.oAuthAccount.update({
         where: { id: existing.id },
         data: {
@@ -151,7 +151,7 @@ export const oauthAccountRepository = {
             throw authErrors.oauthAccountConflict();
           }
           if (existingForUser) {
-            const preserveElevatedToken = hasGitHubRepoScope(existingForUser.scopes);
+            const preserveElevatedToken = Boolean(existingForUser.accessTokenEncrypted) && hasGitHubRepoScope(existingForUser.scopes) && !hasGitHubRepoScope(scopes);
             await tx.oAuthAccount.update({
               where: { id: existingForUser.id },
               data: {
@@ -232,6 +232,9 @@ export const oauthAccountRepository = {
       const existing = await tx.oAuthAccount.findUnique({
         where: { userId_provider: { userId, provider: OAuthProvider.GITHUB } },
       });
+      if (existing && existing.providerAccountId !== profile.providerAccountId) {
+        throw authErrors.oauthAccountConflict();
+      }
       const preserveElevatedToken = Boolean(
         existing &&
         existing.accessTokenEncrypted &&
@@ -239,15 +242,18 @@ export const oauthAccountRepository = {
         !hasGitHubRepoScope(scopes),
       );
 
-      return tx.oAuthAccount.upsert({
-        where: { userId_provider: { userId, provider: OAuthProvider.GITHUB } },
-        update: {
-          providerAccountId: profile.providerAccountId,
-          providerEmail: profile.email || null,
-          providerUsername: profile.username,
-          ...(preserveElevatedToken ? {} : { accessTokenEncrypted, scopes }),
-        },
-        create: {
+      if (existing) {
+        return tx.oAuthAccount.update({
+          where: { id: existing.id },
+          data: {
+            providerEmail: profile.email || null,
+            providerUsername: profile.username,
+            ...(preserveElevatedToken ? {} : { accessTokenEncrypted, scopes }),
+          },
+        });
+      }
+      return tx.oAuthAccount.create({
+        data: {
           userId,
           provider: OAuthProvider.GITHUB,
           providerAccountId: profile.providerAccountId,
@@ -266,6 +272,7 @@ export const oauthAccountRepository = {
         provider: true,
         providerEmail: true,
         providerUsername: true,
+        accessTokenEncrypted: true,
         scopes: true,
       },
     });
@@ -281,7 +288,7 @@ export const oauthAccountRepository = {
         connected: Boolean(github),
         username: github?.providerUsername ?? null,
         scopes: githubScopes,
-        hasRepoScope: hasGitHubRepoScope(github?.scopes),
+        hasRepoScope: Boolean(github?.accessTokenEncrypted) && hasGitHubRepoScope(github?.scopes),
       },
     };
   },

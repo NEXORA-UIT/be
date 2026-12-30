@@ -34,24 +34,21 @@ export function webhookPublicUrl(env: NodeJS.ProcessEnv = process.env): string |
     const url = new URL(base);
     if (url.protocol !== 'https:') return null;
     if (['localhost', '127.0.0.1', '::1', '[::1]'].includes(url.hostname)) return null;
-    return `${base}/api/v1/github/webhooks`;
+    return `${url.origin}/api/v1/github/webhooks`;
   } catch {
     return null;
   }
 }
 
-export function webhookDisplayUrl(
-  env: NodeJS.ProcessEnv = process.env,
-  requestOrigin?: string,
-): string | null {
+export function webhookDisplayUrl(env: NodeJS.ProcessEnv = process.env): string | null {
   const publicUrl = webhookPublicUrl(env);
   if (publicUrl) return publicUrl;
-  const fallbackBase = (env.API_PUBLIC_URL?.trim() || requestOrigin?.trim())?.replace(/\/+$/, '');
+  const fallbackBase = env.API_PUBLIC_URL?.trim();
   if (!fallbackBase) return null;
   try {
     const url = new URL(fallbackBase);
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
-    return `${fallbackBase}/api/v1/github/webhooks`;
+    return `${url.origin}/api/v1/github/webhooks`;
   } catch {
     return null;
   }
@@ -80,7 +77,6 @@ export function extractCardKeys(...texts: Array<string | null | undefined>): str
 
 export function serializeConnection(
   connection: GitHubConnection & { hasOAuth?: boolean },
-  requestOrigin?: string,
 ) {
   return {
     id: connection.id,
@@ -89,7 +85,7 @@ export function serializeConnection(
     repoName: connection.repoName,
     repoFullName: connection.repoFullName,
     defaultBranch: connection.defaultBranch,
-    webhookUrl: webhookDisplayUrl(process.env, requestOrigin),
+    webhookUrl: webhookDisplayUrl(),
     webhookStatus: connection.webhookStatus,
     authMode: connection.accessTokenEncrypted ? 'PAT' : 'OAUTH',
     hasToken: Boolean(connection.accessTokenEncrypted) || Boolean(connection.hasOAuth),
@@ -199,13 +195,13 @@ async function upsertActivity(connection: GitHubConnection, input: ActivityInput
   return saved;
 }
 
-export async function listConnections(userId: string, boardId: string, requestOrigin?: string) {
+export async function listConnections(userId: string, boardId: string) {
   await requireBoardAccess(userId, boardId);
   const rows = await prisma.gitHubConnection.findMany({
     where: { boardId },
     orderBy: { createdAt: 'asc' },
   });
-  return rows.map((row) => serializeConnection(row, requestOrigin));
+  return rows.map((row) => serializeConnection(row));
 }
 
 export async function createConnection(
@@ -213,7 +209,6 @@ export async function createConnection(
   boardId: string,
   input: { repoFullName: string; personalAccessToken?: string; webhookSecret?: string },
   api: GitHubApi = defaultGithubApi,
-  requestOrigin?: string,
 ) {
   await requireBoardWriteAccess(userId, boardId);
   const fullName = input.repoFullName.trim().replace(/^https:\/\/github\.com\//, '');
@@ -273,7 +268,7 @@ export async function createConnection(
       webhookStatus,
     },
   });
-  return serializeConnection(created, requestOrigin);
+  return serializeConnection(created);
 }
 
 async function loadConnection(
