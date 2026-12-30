@@ -7,13 +7,19 @@ import {
 } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '../../../infrastructure/database/prisma.js';
-import { emitAiProposalUpdated, emitBoardChange } from '../../../infrastructure/realtime/events.js';
+import {
+  emitAiProposalUpdated,
+  emitBoardChange,
+  emitUserChange,
+} from '../../../infrastructure/realtime/events.js';
 import {
   requireBoardAccess,
   requireBoardWriteAccess,
 } from '../../../shared/authorization/access.service.js';
 import { accessErrors } from '../../../shared/authorization/access.errors.js';
 import { AppError } from '../../../shared/errors/app.error.js';
+import { countTasks, MAX_TASKS_PER_CARD } from '../../cards/child-resources/repository.js';
+import { countBoardCards, MAX_CARDS_PER_BOARD } from '../../cards/repository/card.repository.js';
 import { canReachCard } from '../../planning/dependencies/dependency.service.js';
 import { runBoardTransaction } from '../../boards/services/board-transaction.service.js';
 import { assertAiEnabled } from '../../system-admin/middlewares/ai-kill-switch.middleware.js';
@@ -45,7 +51,7 @@ const prioritySchema = z.nativeEnum(CardPriority).optional();
 const createCardPayloadSchema = z.object({
   listId: uuid.nullable().optional(),
   title: z.string().trim().min(1).max(200),
-  description: z.string().max(10_000).nullable().optional(),
+  description: z.string().max(20_000).nullable().optional(),
   priority: prioritySchema,
   startDate: isoDateOpt,
   dueDate: isoDateOpt,
@@ -232,28 +238,38 @@ async function assertBoardMembers(
       },
     },
   });
-  const allowed = new Set(board?.memberships.map((m) => m.userId) ?? []);
-
-  if (board && allowed.size < uniqueIds.length) {
-    const missing = uniqueIds.filter((uid) => !allowed.has(uid));
-    const wsOwners = await tx.workspaceMembership.findMany({
-      where: {
-        workspaceId: board.workspaceId,
-        userId: { in: missing },
-        role: 'OWNER',
-        endedAt: null,
-      },
-      select: { userId: true },
-    });
-    for (const owner of wsOwners) allowed.add(owner.userId);
-  }
-
+  const boardMemberIds = new Set(board?.memberships.map((member) => member.userId) ?? []);
+  const workspaceMembers = board
+    ? await tx.workspaceMembership.findMany({
+        where: { workspaceId: board.workspaceId, userId: { in: uniqueIds }, endedAt: null },
+        select: { userId: true, role: true },
+      })
+    : [];
+  const allowed = new Set(
+    workspaceMembers
+      .filter(({ role, userId }) => role === 'OWNER' || boardMemberIds.has(userId))
+      .map(({ userId }) => userId),
+  );
   const invalid = uniqueIds.filter((uid) => !allowed.has(uid));
   if (invalid.length > 0) {
     throw new AppError(
       400,
       'VALIDATION_ERROR',
       `Assignees must be members of this board: ${invalid.join(', ')}`,
+    );
+  }
+
+  const users = await tx.user.findMany({
+    where: { id: { in: uniqueIds } },
+    select: { id: true, status: true },
+  });
+  const activeIds = new Set(users.filter((u) => u.status === 'ACTIVE').map((u) => u.id));
+  const inactive = uniqueIds.filter((uid) => !activeIds.has(uid));
+  if (inactive.length > 0) {
+    throw new AppError(
+      400,
+      'VALIDATION_ERROR',
+      `Assignees must be active users: ${inactive.join(', ')}`,
     );
   }
   return uniqueIds;
@@ -292,8 +308,20 @@ async function resolveTargetListId(
 async function createCardRow(
   tx: Prisma.TransactionClient,
   boardId: string,
+  actorId: string,
   input: z.infer<typeof createCardPayloadSchema>,
 ) {
+  const startDate = input.startDate ? parseFlexibleDate(input.startDate) : null;
+  const dueDate = input.dueDate ? parseFlexibleDate(input.dueDate) : null;
+  if (startDate && dueDate && startDate > dueDate) {
+    throw new AppError(400, 'VALIDATION_ERROR', 'Ngày bắt đầu phải trước hoặc bằng hạn chót');
+  }
+
+  const cardCount = await countBoardCards(tx, boardId);
+  if (cardCount >= MAX_CARDS_PER_BOARD) {
+    throw new AppError(409, 'CARD_LIMIT_REACHED', 'Board đã đạt giới hạn 2.000 Card');
+  }
+
   const listId = await resolveTargetListId(tx, boardId, input.listId);
   const rawAssignees = input.suggestedAssigneeIds ?? input.assigneeIds ?? [];
   const validAssignees = await assertBoardMembers(tx, boardId, rawAssignees);
@@ -316,18 +344,39 @@ async function createCardRow(
       title: input.title,
       description: input.description ?? null,
       priority: input.priority ?? CardPriority.MEDIUM,
-      startDate: input.startDate ? parseFlexibleDate(input.startDate) : null,
-      dueDate: input.dueDate ? parseFlexibleDate(input.dueDate) : null,
+      startDate,
+      dueDate,
       position: (last._max.position ?? 0) + 1024,
     },
   });
+  const notifyUserIds: string[] = [];
   if (validAssignees.length) {
     await tx.cardAssignment.createMany({
       data: validAssignees.map((uid) => ({ cardId: card.id, userId: uid })),
       skipDuplicates: true,
     });
+    for (const uid of validAssignees) {
+      if (uid !== actorId) {
+        notifyUserIds.push(uid);
+      }
+    }
+    if (notifyUserIds.length > 0) {
+      await tx.notification.createMany({
+        data: notifyUserIds.map((uid) => ({
+          userId: uid,
+          actorId,
+          boardId,
+          cardId: card.id,
+          type: 'CARD_ASSIGNED',
+          message: `You were assigned to ${card.cardKey}`,
+        })),
+      });
+    }
   }
-  return { id: card.id, cardKey: card.cardKey, title: card.title, listId };
+  return {
+    card: { id: card.id, cardKey: card.cardKey, title: card.title, listId },
+    notifyUserIds,
+  };
 }
 
 export async function broadcastAiProposalUpdated(
@@ -631,16 +680,19 @@ export async function decideProposal(
 
     let executionResult: Record<string, unknown> = {};
     let logCardId: string | null = null;
+    const assignedNotifyUserIds = new Set<string>();
 
     switch (existing.actionType) {
       case AiActionType.CREATE_CARD: {
         const created = await createCardRow(
           tx,
           boardId,
+          userId,
           validated as z.infer<typeof createCardPayloadSchema>,
         );
-        logCardId = created.id;
-        executionResult = { card: created };
+        for (const uid of created.notifyUserIds) assignedNotifyUserIds.add(uid);
+        logCardId = created.card.id;
+        executionResult = { card: created.card };
         break;
       }
       case AiActionType.CREATE_CARDS_BATCH: {
@@ -648,7 +700,9 @@ export async function decideProposal(
         const rows = batch.items ?? batch.cards ?? [];
         const created = [];
         for (const item of rows) {
-          created.push(await createCardRow(tx, boardId, item));
+          const out = await createCardRow(tx, boardId, userId, item);
+          for (const uid of out.notifyUserIds) assignedNotifyUserIds.add(uid);
+          created.push(out.card);
         }
         executionResult = {
           cards: created,
@@ -664,14 +718,18 @@ export async function decideProposal(
           select: { id: true, cardKey: true, title: true, updatedAt: true },
         });
         if (!card) throw accessErrors.notFound('Card');
+        const normalizedItems = data.items
+          ? [...data.items].sort((a, b) => (a.position ?? 0) - (b.position ?? 0))
+          : (data.tasks ?? []).map((title) => ({ title }));
+        const existingTaskCount = await countTasks(tx, card.id);
+        if (existingTaskCount + normalizedItems.length > MAX_TASKS_PER_CARD) {
+          throw new AppError(409, 'TASK_LIMIT_REACHED', 'Card đạt giới hạn tối đa 50 Tasks');
+        }
         const last = await tx.task.aggregate({
           where: { cardId: card.id },
           _max: { position: true },
         });
         let pos = last._max.position ?? 0;
-        const normalizedItems = data.items
-          ? [...data.items].sort((a, b) => (a.position ?? 0) - (b.position ?? 0))
-          : (data.tasks ?? []).map((title) => ({ title }));
 
         const createdTasks = [];
         for (const item of normalizedItems) {
@@ -700,18 +758,29 @@ export async function decideProposal(
         const data = validated as z.infer<typeof rescheduleCardPayloadSchema>;
         const card = await tx.card.findFirst({
           where: { id: data.cardId, boardId, deletedAt: null },
-          select: { id: true, updatedAt: true },
+          select: { id: true, startDate: true, dueDate: true, updatedAt: true },
         });
         if (!card) throw accessErrors.notFound('Card');
+        const nextStartDate =
+          data.startDate !== undefined
+            ? data.startDate
+              ? parseFlexibleDate(data.startDate)
+              : null
+            : card.startDate;
+        const nextDueDate =
+          data.dueDate !== undefined
+            ? data.dueDate
+              ? parseFlexibleDate(data.dueDate)
+              : null
+            : card.dueDate;
+        if (nextStartDate && nextDueDate && nextStartDate > nextDueDate) {
+          throw new AppError(400, 'VALIDATION_ERROR', 'Ngày bắt đầu phải trước hoặc bằng hạn chót');
+        }
         const updatedCard = await tx.card.update({
           where: { id: card.id },
           data: {
-            ...(data.startDate !== undefined
-              ? { startDate: data.startDate ? parseFlexibleDate(data.startDate) : null }
-              : {}),
-            ...(data.dueDate !== undefined
-              ? { dueDate: data.dueDate ? parseFlexibleDate(data.dueDate) : null }
-              : {}),
+            ...(data.startDate !== undefined ? { startDate: nextStartDate } : {}),
+            ...(data.dueDate !== undefined ? { dueDate: nextDueDate } : {}),
             updatedAt: monotonicUpdatedAt(card.updatedAt),
           },
           select: { id: true, startDate: true, dueDate: true, updatedAt: true },
@@ -724,11 +793,17 @@ export async function decideProposal(
         const data = validated as z.infer<typeof reassignCardPayloadSchema>;
         const card = await tx.card.findFirst({
           where: { id: data.cardId, boardId, deletedAt: null },
-          select: { id: true, updatedAt: true },
+          select: { id: true, cardKey: true, updatedAt: true },
         });
         if (!card) throw accessErrors.notFound('Card');
         const rawAssignees = data.suggestedAssigneeIds ?? data.assigneeIds ?? [];
         const validAssignees = await assertBoardMembers(tx, boardId, rawAssignees);
+
+        const existingAssignments = await tx.cardAssignment.findMany({
+          where: { cardId: card.id },
+          select: { userId: true },
+        });
+        const existingAssigneeSet = new Set(existingAssignments.map((a) => a.userId));
 
         await tx.cardAssignment.deleteMany({ where: { cardId: card.id } });
         if (validAssignees.length > 0) {
@@ -736,6 +811,22 @@ export async function decideProposal(
             data: validAssignees.map((uid) => ({ cardId: card.id, userId: uid })),
             skipDuplicates: true,
           });
+          const newlyAssigned = validAssignees.filter(
+            (uid) => uid !== userId && !existingAssigneeSet.has(uid),
+          );
+          if (newlyAssigned.length > 0) {
+            await tx.notification.createMany({
+              data: newlyAssigned.map((uid) => ({
+                userId: uid,
+                actorId: userId,
+                boardId,
+                cardId: card.id,
+                type: 'CARD_ASSIGNED',
+                message: `You were assigned to ${card.cardKey}`,
+              })),
+            });
+            for (const uid of newlyAssigned) assignedNotifyUserIds.add(uid);
+          }
         }
         await tx.card.update({
           where: { id: card.id },
@@ -1126,7 +1217,12 @@ export async function decideProposal(
       },
     });
 
-    return { proposal: savedProposal, result: executionResult, idempotentReplay: false };
+    return {
+      proposal: savedProposal,
+      result: executionResult,
+      idempotentReplay: false,
+      assignedNotifyUserIds: [...assignedNotifyUserIds],
+    };
   });
 
   if (!txOut.idempotentReplay) {
@@ -1137,8 +1233,15 @@ export async function decideProposal(
       decidedBy: userId,
       conversationId: existing.conversationId,
     });
+    for (const uid of txOut.assignedNotifyUserIds ?? []) {
+      emitUserChange(uid, 'notifications');
+    }
     await emitBoardChange(boardId, 'BOARD_CHANGED').catch(() => undefined);
   }
 
-  return txOut;
+  return {
+    proposal: txOut.proposal,
+    result: txOut.result,
+    idempotentReplay: txOut.idempotentReplay,
+  };
 }

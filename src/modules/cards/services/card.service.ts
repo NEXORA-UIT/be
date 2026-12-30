@@ -263,14 +263,32 @@ export async function listBoardCards(userId: string, boardId: string, query: Car
 export async function getCard(userId: string, cardId: string) {
   const card = await prisma.card.findFirst({
     where: { id: cardId, deletedAt: null },
-    include: { list: { select: { statusGroup: true } } },
+    include: {
+      list: { select: { statusGroup: true } },
+      assignments: { select: { userId: true }, orderBy: { userId: 'asc' } },
+      labelLinks: {
+        select: { label: { select: { id: true, name: true, color: true } } },
+        orderBy: { label: { name: 'asc' } },
+      },
+      _count: {
+        select: {
+          comments: { where: { deletedAt: null } },
+          attachments: true,
+        },
+      },
+    },
   });
   if (!card) throw accessErrors.notFound('Card');
   await requireBoardAccess(userId, card.boardId);
   const taskCounts = await prisma.$transaction((transaction) =>
     countTasksByCardIds(transaction, [card.id]),
   );
-  return toCardResponse(card, taskCounts.get(card.id));
+  return toCardResponse(card, taskCounts.get(card.id), {
+    assigneeIds: card.assignments.map((assignment) => assignment.userId),
+    labels: card.labelLinks.map((link) => link.label),
+    commentsCount: card._count.comments,
+    attachmentsCount: card._count.attachments,
+  });
 }
 
 export async function updateCard(userId: string, cardId: string, input: UpdateCardDto) {

@@ -13,6 +13,7 @@ export interface ObjectStoragePutOptions {
   storageKey: string;
   contentType: string;
   fileName: string;
+  contentDisposition?: string;
 }
 
 export function assertValidAttachmentStorageKey(storageKey: string): void {
