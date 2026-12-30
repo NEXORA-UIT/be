@@ -116,7 +116,7 @@ async function requireActiveBoardAiAccess(userId: string, boardId: string) {
 export async function listConversations(userId: string, boardId: string) {
   await requireActiveBoardAiAccess(userId, boardId);
   return prisma.aiConversation.findMany({
-    where: { boardId, userId, NOT: { title: '__KB_RAG_HISTORY__' } },
+    where: { boardId, userId, OR: [{ title: null }, { NOT: { title: '__KB_RAG_HISTORY__' } }] },
     orderBy: { updatedAt: 'desc' },
     take: 50,
     select: {
@@ -170,7 +170,6 @@ export async function getConversation(
     include: {
       messages: { orderBy: { createdAt: 'asc' } },
       proposals: {
-        ...(options?.proposalStatus ? { where: { status: options.proposalStatus } } : {}),
         orderBy: { createdAt: 'asc' },
       },
     },
@@ -190,6 +189,9 @@ export async function getConversation(
 
   return {
     ...conversation,
+    proposals: conversation.proposals.filter(
+      (proposal) => !options?.proposalStatus || proposal.status === options.proposalStatus,
+    ),
     messages: conversation.messages.map((msg) => ({
       ...msg,
       proposalIds: proposalIdsByMessageId.get(msg.id) ?? [],
@@ -558,7 +560,12 @@ export async function streamAgentChat(
   let history: Array<{ role: 'user' | 'assistant'; content: string }> = [];
   if (conversationId) {
     const exists = await prisma.aiConversation.findFirst({
-      where: { id: conversationId, boardId, userId },
+      where: {
+        id: conversationId,
+        boardId,
+        userId,
+        OR: [{ title: null }, { NOT: { title: '__KB_RAG_HISTORY__' } }],
+      },
       select: { id: true },
     });
     if (!exists) throw accessErrors.notFound('AI Conversation');
@@ -832,9 +839,19 @@ export async function streamAgentChat(
         }
       }
 
-      const scanTextValue = async (text: string): Promise<string> => {
-        if (!text) return '';
-        const scan = await scanOutputWithFirewall(text, fetchImpl, firewallContext);
+      const structuredScanSignal = AbortSignal.any([
+        abortController.signal,
+        AbortSignal.timeout(3_000),
+      ]);
+      const scanStructuredText = async (text: string): Promise<string> => {
+        abortController.signal.throwIfAborted();
+        const scan = await scanOutputWithFirewall(
+          text,
+          fetchImpl,
+          firewallContext,
+          structuredScanSignal,
+        );
+        abortController.signal.throwIfAborted();
         if (scan.canaryLeaked) {
           console.warn('[security] prompt-firewall structured CANARY_LEAK detected — aborting', {
             boardId,
@@ -849,58 +866,80 @@ export async function streamAgentChat(
             alertTriggered: scan.alertTriggered,
           });
         }
-        return redactSecrets(scan.redactedText);
-      };
-
-      const scanStructuredValue = async (value: unknown): Promise<unknown> => {
-        if (typeof value === 'string') return scanTextValue(value);
-        if (Array.isArray(value)) {
-          return Promise.all(value.map((item) => scanStructuredValue(item)));
-        }
-        if (value && typeof value === 'object') {
-          const out: Record<string, unknown> = Object.create(null);
-          for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-            out[redactSecrets(k)] = await scanStructuredValue(v);
-          }
-          return out;
-        }
-        return value;
+        return scan.redactedText;
       };
 
       const scanJsonField = async <T>(field: T): Promise<T> => {
-        if (field === undefined || field === null) return field;
-        return (await scanStructuredValue(field)) as T;
+        const serialized = JSON.stringify(field);
+        const scanned = await scanStructuredText(serialized);
+        try {
+          return redactJsonValue(JSON.parse(scanned)) as T;
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+        }
+
+        // Some firewall substitutions break JSON escaping. Scan original string values
+        // with the same deadline and bound the number of outstanding requests.
+        const jobs: Array<() => Promise<void>> = [];
+        const visit = (value: unknown, assign: (value: unknown) => void): void => {
+          if (typeof value === 'string') {
+            jobs.push(async () => assign(redactSecrets(await scanStructuredText(value))));
+          } else if (Array.isArray(value)) {
+            const out = new Array<unknown>(value.length);
+            assign(out);
+            value.forEach((item, index) => visit(item, (safe) => (out[index] = safe)));
+          } else if (value && typeof value === 'object') {
+            const out: Record<string, unknown> = Object.create(null);
+            assign(out);
+            for (const [key, item] of Object.entries(value)) {
+              visit(item, (safe) => (out[redactSecrets(key)] = safe));
+            }
+          } else {
+            assign(value);
+          }
+        };
+
+        let output: unknown;
+        visit(field, (value) => (output = value));
+        let nextJob = 0;
+        await Promise.all(
+          Array.from({ length: Math.min(4, jobs.length) }, async () => {
+            while (nextJob < jobs.length) {
+              const job = jobs[nextJob++]!;
+              await job();
+            }
+          }),
+        );
+        return output as T;
       };
 
-      const sanitizeGithubReferences = async (
-        rawRefs: unknown[],
-      ): Promise<SanitizedGithubReference[]> => {
+      const sanitizeGithubReferences = (refs: unknown[]): SanitizedGithubReference[] => {
         const out: SanitizedGithubReference[] = [];
-        for (const item of rawRefs) {
+        for (const item of refs) {
           if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
           const rec = item as Record<string, unknown>;
-          const label = typeof rec.label === 'string' ? await scanTextValue(rec.label) : '';
-          const kind = typeof rec.kind === 'string' ? await scanTextValue(rec.kind) : '';
+          const label = typeof rec.label === 'string' ? rec.label : '';
+          const kind = typeof rec.kind === 'string' ? rec.kind : '';
           const rawRepo =
             typeof rec.repo === 'string'
               ? rec.repo
               : typeof rec.repository === 'string'
                 ? rec.repository
                 : '';
-          const repo = rawRepo ? await scanTextValue(rawRepo) : '';
+          const repo = rawRepo;
           const url = sanitizeGithubUrl(rec.url);
           const entry: SanitizedGithubReference = { label, kind, repo, url };
           if (typeof rec.path === 'string' && rec.path.trim()) {
-            entry.path = await scanTextValue(rec.path);
+            entry.path = rec.path;
           }
           if (typeof rec.ref === 'string' && rec.ref.trim()) {
-            entry.ref = await scanTextValue(rec.ref);
+            entry.ref = rec.ref;
           }
           if (typeof rec.title === 'string' && rec.title.trim()) {
-            entry.title = await scanTextValue(rec.title);
+            entry.title = rec.title;
           }
           if (typeof rec.identifier === 'string' && rec.identifier.trim()) {
-            entry.identifier = await scanTextValue(rec.identifier);
+            entry.identifier = rec.identifier;
           }
           out.push(entry);
         }
@@ -924,7 +963,7 @@ export async function streamAgentChat(
           ? donePayload.githubReferences
           : undefined;
       const scannedGithubReferences = rawGithubReferences
-        ? await sanitizeGithubReferences(rawGithubReferences)
+        ? sanitizeGithubReferences(await scanJsonField(rawGithubReferences))
         : undefined;
       const scannedExecutionSteps = Array.isArray(donePayload.execution_steps)
         ? await scanJsonField(donePayload.execution_steps)
@@ -936,7 +975,7 @@ export async function streamAgentChat(
         : Array.isArray(donePayload.proposals)
           ? donePayload.proposals
           : undefined;
-      const scannedProposals = rawUpstreamProposals
+      const scannedProposals = canPropose && rawUpstreamProposals
         ? await scanJsonField(rawUpstreamProposals)
         : undefined;
 
