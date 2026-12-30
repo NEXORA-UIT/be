@@ -2,10 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, open, rename, rm } from 'node:fs/promises';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 
-const ATTACHMENT_STORAGE_KEY_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const WORKSPACE_ATTACHMENT_STORAGE_KEY_PATTERN =
-  /^workspaces\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/boards\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/(?!\.{1,2}$)(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+$/i;
+const UUID_SEGMENT = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+const ATTACHMENT_STORAGE_KEY_PATTERN = new RegExp(`^${UUID_SEGMENT}$`, 'i');
+const WORKSPACE_ATTACHMENT_STORAGE_KEY_PATTERN = new RegExp(
+  `^workspaces/${UUID_SEGMENT}/boards/${UUID_SEGMENT}/${UUID_SEGMENT}/(?!\\.{1,2}$)(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+$`,
+  'i',
+);
 
 export interface ObjectStoragePutOptions {
   storageKey: string;

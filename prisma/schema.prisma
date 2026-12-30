@@ -535,6 +535,7 @@ model KnowledgeDocument {
   @@index([boardId], map: "idx_documents_board_id")
   @@index([status], map: "idx_documents_status")
   @@index([boardId, deletedAt], map: "idx_documents_board_deleted_at")
+  // Partial unique index (board_id, checksum) WHERE deleted_at IS NULL is managed in SQL migration.
   @@map("documents")
 }
 
