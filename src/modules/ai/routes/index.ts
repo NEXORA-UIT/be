@@ -77,12 +77,24 @@ aiRouter.get(
   requireAuth,
   requireAiEnabled,
   wrap(async (request, response) => {
+    let proposalStatus: AiProposalStatus | undefined;
+    if (request.query.proposalStatus !== undefined) {
+      if (typeof request.query.proposalStatus !== 'string') {
+        throw new AppError(400, 'VALIDATION_ERROR', 'Invalid proposalStatus');
+      }
+      const upper = request.query.proposalStatus.toUpperCase();
+      if (!Object.values(AiProposalStatus).includes(upper as AiProposalStatus)) {
+        throw new AppError(400, 'VALIDATION_ERROR', 'Invalid proposalStatus');
+      }
+      proposalStatus = upper as AiProposalStatus;
+    }
     response.json({
       success: true,
       data: await getConversation(
         request.auth.userId,
         paramUuid(request, 'boardId'),
         paramUuid(request, 'conversationId'),
+        { proposalStatus },
       ),
     });
   }),
@@ -138,9 +150,10 @@ const srsPlanSchema = z.object({
 const configuredSrsPlanLimit = Number(process.env.SRS_PLAN_RATE_LIMIT_MAX);
 const srsPlanRateLimiter = rateLimit({
   windowMs: 10 * 60_000,
-  limit: Number.isSafeInteger(configuredSrsPlanLimit) && configuredSrsPlanLimit > 0
-    ? configuredSrsPlanLimit
-    : 5,
+  limit:
+    Number.isSafeInteger(configuredSrsPlanLimit) && configuredSrsPlanLimit > 0
+      ? configuredSrsPlanLimit
+      : 5,
   standardHeaders: 'draft-7',
   legacyHeaders: false,
   skip: () => process.env.NODE_ENV === 'test',
@@ -182,18 +195,27 @@ aiRouter.get(
   '/boards/:boardId/ai/proposals',
   requireAuth,
   wrap(async (request, response) => {
-    const rawStatus =
-      typeof request.query.status === 'string' ? request.query.status.toUpperCase() : undefined;
-    const status =
-      rawStatus && Object.values(AiProposalStatus).includes(rawStatus as AiProposalStatus)
-        ? (rawStatus as AiProposalStatus)
-        : undefined;
-    const rawConversationId =
-      typeof request.query.conversationId === 'string' ? request.query.conversationId : undefined;
-    const conversationId =
-      rawConversationId && uuid.safeParse(rawConversationId).success
-        ? rawConversationId
-        : undefined;
+    let status: AiProposalStatus | undefined;
+    if (request.query.status !== undefined) {
+      if (typeof request.query.status !== 'string') {
+        throw new AppError(400, 'VALIDATION_ERROR', 'Invalid status');
+      }
+      const rawStatus = request.query.status.toUpperCase();
+      if (!Object.values(AiProposalStatus).includes(rawStatus as AiProposalStatus)) {
+        throw new AppError(400, 'VALIDATION_ERROR', 'Invalid status');
+      }
+      status = rawStatus as AiProposalStatus;
+    }
+    let conversationId: string | undefined;
+    if (request.query.conversationId !== undefined) {
+      if (
+        typeof request.query.conversationId !== 'string' ||
+        !uuid.safeParse(request.query.conversationId).success
+      ) {
+        throw new AppError(400, 'VALIDATION_ERROR', 'Invalid conversationId');
+      }
+      conversationId = request.query.conversationId;
+    }
     const rawLimit =
       typeof request.query.limit === 'string'
         ? Number.parseInt(request.query.limit, 10)

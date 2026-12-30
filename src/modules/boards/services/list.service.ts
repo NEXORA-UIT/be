@@ -171,7 +171,7 @@ export async function archiveList(userId: string, listId: string, input: Archive
     if (input.moveCardsToListId) {
       const target = await transaction.list.findUnique({
         where: { id: input.moveCardsToListId },
-        select: { id: true, boardId: true, archivedAt: true },
+        select: { id: true, boardId: true, archivedAt: true, statusGroup: true },
       });
       if (!target || target.boardId !== list.boardId || target.archivedAt || target.id === listId) {
         throw accessErrors.notFound('List đích');
@@ -187,13 +187,12 @@ export async function archiveList(userId: string, listId: string, input: Archive
         for (const [index, targetCard] of targetCards.entries()) {
           const position = (index + 1) * POSITION_STEP;
           if (targetCard.position !== position) {
-            await transaction.card.update({
-              where: { id: targetCard.id },
-              data: {
-                position,
-                updatedAt: nextMonotonicTimestamp(targetCard.updatedAt),
-              },
-            });
+            // Use raw SQL so sibling card reindexing does not bump updatedAt (avoids false OCC conflicts).
+            await transaction.$executeRaw`
+              UPDATE "Card"
+              SET "position" = ${position}
+              WHERE "id" = ${targetCard.id}::uuid
+            `;
           }
         }
         positions = appendedPositions(targetCards.length * POSITION_STEP, activeCards.length);
@@ -218,6 +217,11 @@ export async function archiveList(userId: string, listId: string, input: Archive
             details: { fromListId: listId, toListId: target.id, reason: 'LIST_ARCHIVED' },
           },
         });
+      }
+      if (target.statusGroup === ListStatusGroup.DONE) {
+        for (const card of activeCards) {
+          await assertCardCanEnterDone(transaction, card.id);
+        }
       }
     } else if (input.archiveCards && activeCards.length > 0) {
       const archivedAt = new Date();

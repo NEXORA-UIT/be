@@ -3,9 +3,13 @@ import { randomUUID } from 'node:crypto';
 import { parseAllowedOrigins } from '../../../app.js';
 import { authConfig } from '../../../config/auth.config.js';
 import { attachmentStorage } from '../../../infrastructure/storage/attachment-storage.js';
-import { assertValidAttachmentStorageKey } from '../../../infrastructure/storage/object-storage.js';
+import { prisma } from '../../../infrastructure/database/prisma.js';
+import {
+  assertValidAvatarStorageKey,
+  extractLocalAvatarStorageKey,
+  LOCAL_AVATAR_PREFIX,
+} from '../utils/avatar-storage.util.js';
 import { AppError } from '../../../shared/errors/app.error.js';
-import { userRepository } from '../repository/user.repository.js';
 import { profile } from '../utils/user.mapper.js';
 import type {
   RegisterDto,
@@ -153,38 +157,79 @@ export async function resetPasswordController(request: Request, response: Respon
   response.status(200).json({ success: true, data: {} });
 }
 
+const ALLOWED_AVATAR_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+
 export async function uploadAvatarController(request: Request, response: Response) {
   const file = request.file;
   if (!file) {
     throw new AppError(400, 'AVATAR_FILE_REQUIRED', 'Vui lòng chọn tệp ảnh đại diện');
   }
 
+  const detectedMime = detectImageContentType(file.buffer);
+  if (!ALLOWED_AVATAR_MIME_TYPES.has(detectedMime)) {
+    throw new AppError(
+      400,
+      'INVALID_AVATAR_TYPE',
+      'Chỉ hỗ trợ ảnh PNG, JPEG, WEBP hoặc GIF hợp lệ',
+    );
+  }
+
   const storageKey = randomUUID();
   await attachmentStorage.put(file.buffer, {
     storageKey,
-    contentType: file.mimetype,
+    contentType: detectedMime,
     fileName: file.originalname || 'avatar.png',
   });
 
-  const avatarUrl = `/api/v1/auth/avatars/${storageKey}`;
-  const updated = await userRepository.updateProfile(request.auth.userId, { avatarUrl });
+  const avatarUrl = `${LOCAL_AVATAR_PREFIX}${storageKey}`;
+  let updated;
+  try {
+    updated = await prisma.$transaction(async (tx) => {
+      const userId = request.auth.userId;
+      const [current] = await tx.$queryRaw<{ avatarUrl: string | null }[]>`
+        SELECT "avatarUrl" FROM "User" WHERE id = ${userId}::uuid FOR UPDATE
+      `;
+      const user = await tx.user.update({ where: { id: userId }, data: { avatarUrl } });
+      const previousAvatarKey = extractLocalAvatarStorageKey(current?.avatarUrl);
+      if (previousAvatarKey && current?.avatarUrl) {
+        const references = await tx.user.count({ where: { avatarUrl: current.avatarUrl } });
+        if (references === 0) {
+          await tx.pendingObjectCleanup.upsert({
+            where: { storageKey: previousAvatarKey },
+            create: { storageKey: previousAvatarKey },
+            update: {},
+          });
+        }
+      }
+      return user;
+    });
+  } catch (error) {
+    try {
+      await attachmentStorage.delete(storageKey);
+    } catch {
+      await prisma.pendingObjectCleanup
+        .upsert({ where: { storageKey }, create: { storageKey }, update: {} })
+        .catch(() => console.error('Could not queue avatar upload cleanup'));
+    }
+    throw error;
+  }
+
+  response.setHeader('X-Content-Type-Options', 'nosniff');
   response.status(200).json({ success: true, data: profile(updated) });
 }
 
 function detectImageContentType(buffer: Buffer): string {
   if (
-    buffer.length >= 4 &&
-    buffer[0] === 0x89 &&
-    buffer[1] === 0x50 &&
-    buffer[2] === 0x4e &&
-    buffer[3] === 0x47
+    buffer.length >= 8 &&
+    buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
   ) {
     return 'image/png';
   }
   if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
     return 'image/jpeg';
   }
-  if (buffer.length >= 4 && buffer.subarray(0, 4).toString('ascii') === 'GIF8') {
+  const gifSignature = buffer.subarray(0, 6).toString('ascii');
+  if (gifSignature === 'GIF87a' || gifSignature === 'GIF89a') {
     return 'image/gif';
   }
   if (
@@ -200,14 +245,24 @@ function detectImageContentType(buffer: Buffer): string {
 export async function getAvatarController(request: Request, response: Response) {
   const storageKey = String(request.params.storageKey ?? '');
   try {
-    assertValidAttachmentStorageKey(storageKey);
+    assertValidAvatarStorageKey(storageKey);
   } catch {
     throw new AppError(404, 'AVATAR_NOT_FOUND', 'Không tìm thấy ảnh đại diện');
   }
 
   try {
+    const owner = await prisma.user.findFirst({
+      where: { avatarUrl: `${LOCAL_AVATAR_PREFIX}${storageKey}` },
+      select: { id: true },
+    });
+    if (!owner) throw new AppError(404, 'AVATAR_NOT_FOUND', 'Không tìm thấy ảnh đại diện');
     const content = await attachmentStorage.get(storageKey);
-    response.type(detectImageContentType(content));
+    const mimeType = detectImageContentType(content);
+    if (!ALLOWED_AVATAR_MIME_TYPES.has(mimeType)) {
+      throw new AppError(404, 'AVATAR_NOT_FOUND', 'Không tìm thấy ảnh đại diện');
+    }
+    response.type(mimeType);
+    response.setHeader('X-Content-Type-Options', 'nosniff');
     response.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
     response.status(200).send(content);
   } catch {
