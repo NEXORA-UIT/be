@@ -212,8 +212,8 @@ export async function scanOutputWithFirewall(
       boardId: context?.boardId,
       incidentType: 'CANARY_LEAK',
       severity: 'CRITICAL',
-      actionTaken: 'REDACTED',
-      summary: 'Canary token leak detected in AI output and redacted',
+      actionTaken: 'BLOCKED',
+      summary: 'Canary token leak detected in AI output and blocked',
     });
   } else if (alertTriggered) {
     void recordSecurityIncident({
