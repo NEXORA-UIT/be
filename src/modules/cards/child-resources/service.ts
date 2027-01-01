@@ -55,7 +55,7 @@ async function bumpCard(
   });
 }
 
-async function requireBoardAssignee(
+export async function requireBoardAssignee(
   transaction: Prisma.TransactionClient,
   userId: string,
   boardId: string,

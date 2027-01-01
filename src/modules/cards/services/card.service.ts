@@ -101,7 +101,7 @@ async function rewritePositions(
   }
 }
 
-async function nextCardPosition(transaction: Prisma.TransactionClient, listId: string) {
+export async function nextCardPosition(transaction: Prisma.TransactionClient, listId: string) {
   const cards = await listCardsForPositioning(transaction, listId);
   const lastPosition = cards.at(-1)?.position;
   const nextPosition = (lastPosition ?? 0) + POSITION_STEP;

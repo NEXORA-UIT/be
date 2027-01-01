@@ -10,6 +10,7 @@ import {
   restoreCard,
   updateCard,
 } from '../services/card.service.js';
+import { bulkUpdateCards } from '../services/bulk-card.service.js';
 
 function routeParam(request: Request, name: string): string {
   const value = request.params[name];
@@ -43,6 +44,15 @@ export async function updateCardController(request: Request, response: Response)
 export async function moveCardController(request: Request, response: Response) {
   const card = await moveCard(request.auth.userId, routeParam(request, 'id'), request.body);
   response.json({ success: true, data: card });
+}
+
+export async function bulkUpdateCardsController(request: Request, response: Response) {
+  const result = await bulkUpdateCards(
+    request.auth.userId,
+    routeParam(request, 'boardId'),
+    request.body,
+  );
+  response.json({ success: true, data: result });
 }
 
 export async function archiveCardController(request: Request, response: Response) {
