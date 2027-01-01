@@ -10,6 +10,7 @@ import {
   type BoardChangeEvent,
 } from '../../src/infrastructure/realtime/events.js';
 import { issueTokens } from '../../src/modules/auth/services/token.service.js';
+import { bulkUpdateCards } from '../../src/modules/cards/services/bulk-card.service.js';
 import { createWorkspace } from '../../src/modules/workspaces/services/workspace.service.js';
 
 describe('Bulk Card Actions REST flows (PATCH /boards/:boardId/cards/bulk)', () => {
@@ -380,5 +381,113 @@ describe('Bulk Card Actions REST flows (PATCH /boards/:boardId/cards/bulk)', () 
     assert.equal(failedMap.get(c3.id), 'CARD_CONFLICT');
     assert.equal(boardEvents.filter((e) => e.boardId === board.id).length, 1);
     assert.equal(boardEvents[0].change, 'CARD_ARCHIVED');
+  });
+
+  it('returns HTTP 200 and still emits user notifications if post-commit emitBoardChange rejects', async () => {
+    const { owner, workspace, board, todo } = await createFixture();
+    const member = await createActor('bulk-emit-fail-member');
+    await prisma.workspaceMembership.create({
+      data: { workspaceId: workspace.id, userId: member.user.id, role: 'MEMBER' },
+    });
+    await prisma.boardMembership.create({
+      data: { boardId: board.id, userId: member.user.id, role: 'MEMBER' },
+    });
+    const c1 = await createCard(owner.accessToken, todo.id, 'Emit fail card');
+
+    const localUserEvents: Array<{ userId: string; change: string }> = [];
+    const restoreThrowingGateway = registerRealtimeGateway({
+      emitBoardChange: async () => {
+        throw new Error('Redis unavailable');
+      },
+      emitWorkspaceChange: async () => {},
+      emitUserChange: (userId, change) => {
+        localUserEvents.push({ userId, change });
+      },
+      emitAiProposalUpdated: () => {},
+      disconnectSession: async () => {},
+      disconnectUser: async () => {},
+      disconnectBoard: async () => {},
+      disconnectWorkspace: async () => {},
+    });
+
+    try {
+      const res = await call(`/boards/${board.id}/cards/bulk`, 'PATCH', owner.accessToken, {
+        action: 'ASSIGN',
+        userId: member.user.id,
+        items: [{ cardId: c1.id, updatedAt: c1.updatedAt }],
+      });
+      assert.equal(res.status, 200, JSON.stringify(res.body));
+      assert.equal(res.body.data.succeeded.length, 1);
+      assert.equal(localUserEvents.filter((e) => e.userId === member.user.id).length, 1);
+    } finally {
+      restoreThrowingGateway();
+      unregisterGateway = registerRealtimeGateway({
+        emitBoardChange: async (event) => {
+          boardEvents.push(event);
+        },
+        emitWorkspaceChange: async () => {},
+        emitUserChange: (userId, change) => {
+          userEvents.push({ userId, change });
+        },
+        emitAiProposalUpdated: () => {},
+        disconnectSession: async () => {},
+        disconnectUser: async () => {},
+        disconnectBoard: async () => {},
+        disconnectWorkspace: async () => {},
+      });
+    }
+  });
+
+  it('re-checks requireBoardAssignee inside each per-card transaction on ASSIGN', async () => {
+    const { owner, workspace, board, todo } = await createFixture();
+    const member = await createActor('bulk-toctou-member');
+    await prisma.workspaceMembership.create({
+      data: { workspaceId: workspace.id, userId: member.user.id, role: 'MEMBER' },
+    });
+    await prisma.boardMembership.create({
+      data: { boardId: board.id, userId: member.user.id, role: 'MEMBER' },
+    });
+    const c1 = await createCard(owner.accessToken, todo.id, 'TOCTOU 1');
+    const c2 = await createCard(owner.accessToken, todo.id, 'TOCTOU 2');
+
+    // Intercept the 3rd transaction (card 2) to revoke board membership mid-batch after card 1 commits.
+    const originalTx = prisma.$transaction.bind(prisma);
+    let txCount = 0;
+    let revoked = false;
+    (prisma as unknown as { $transaction: typeof prisma.$transaction }).$transaction = (async (
+      ...args: Parameters<typeof prisma.$transaction>
+    ) => {
+      txCount += 1;
+      if (txCount === 3 && !revoked) {
+        revoked = true;
+        await prisma.boardMembership.deleteMany({
+          where: { boardId: board.id, userId: member.user.id },
+        });
+      }
+      return (originalTx as (...a: unknown[]) => unknown)(...args);
+    }) as typeof prisma.$transaction;
+
+    try {
+      const result = await bulkUpdateCards(owner.user.id, board.id, {
+        action: 'ASSIGN',
+        userId: member.user.id,
+        items: [
+          { cardId: c1.id, updatedAt: new Date(c1.updatedAt) },
+          { cardId: c2.id, updatedAt: new Date(c2.updatedAt) },
+        ],
+      });
+      assert.deepEqual(
+        result.succeeded.map((s) => s.cardId),
+        [c1.id],
+      );
+      assert.equal(result.failed.length, 1);
+      assert.equal(result.failed[0].cardId, c2.id);
+      const assignmentOnC2 = await prisma.cardAssignment.findUnique({
+        where: { cardId_userId: { cardId: c2.id, userId: member.user.id } },
+      });
+      assert.equal(assignmentOnC2, null);
+    } finally {
+      (prisma as unknown as { $transaction: typeof prisma.$transaction }).$transaction = originalTx;
+    }
   });
 });

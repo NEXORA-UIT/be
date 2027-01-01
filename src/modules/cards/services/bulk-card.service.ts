@@ -128,6 +128,7 @@ export async function bulkUpdateCards(
         }
 
         if (input.action === 'ASSIGN') {
+          await requireBoardAssignee(transaction, input.userId, boardId);
           const existing = await transaction.cardAssignment.findUnique({
             where: { cardId_userId: { cardId: card.id, userId: input.userId } },
           });
@@ -226,10 +227,26 @@ export async function bulkUpdateCards(
   }
 
   if (succeeded.some((entry) => !entry.skipped)) {
-    await emitBoardChange(boardId, CHANGE_BY_ACTION[input.action]);
+    try {
+      await emitBoardChange(boardId, CHANGE_BY_ACTION[input.action]);
+    } catch (error) {
+      console.error('[bulkUpdateCards] failed to emit board change', {
+        boardId,
+        action: input.action,
+        errorName: error instanceof Error ? error.name : 'UnknownError',
+      });
+    }
   }
   if (input.action === 'ASSIGN' && createdNotification && input.userId !== userId) {
-    emitUserChange(input.userId, 'notifications');
+    try {
+      emitUserChange(input.userId, 'notifications');
+    } catch (error) {
+      console.error('[bulkUpdateCards] failed to emit user notification', {
+        boardId,
+        userId: input.userId,
+        errorName: error instanceof Error ? error.name : 'UnknownError',
+      });
+    }
   }
 
   return { action: input.action, succeeded, failed };
