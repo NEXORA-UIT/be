@@ -379,8 +379,9 @@ describe('Bulk Card Actions REST flows (PATCH /boards/:boardId/cards/bulk)', () 
     const failedMap = new Map(res.body.data.failed.map((f: any) => [f.cardId, f.code]));
     assert.equal(failedMap.get(c2.id), 'CARD_ALREADY_ARCHIVED');
     assert.equal(failedMap.get(c3.id), 'CARD_CONFLICT');
-    assert.equal(boardEvents.filter((e) => e.boardId === board.id).length, 1);
-    assert.equal(boardEvents[0].change, 'CARD_ARCHIVED');
+    const archivedEmits = boardEvents.filter((e) => e.boardId === board.id);
+    assert.equal(archivedEmits.length, 1);
+    assert.equal(archivedEmits[0].change, 'CARD_ARCHIVED');
   });
 
   it('returns HTTP 200 and still emits user notifications if post-commit emitBoardChange rejects', async () => {
@@ -489,5 +490,58 @@ describe('Bulk Card Actions REST flows (PATCH /boards/:boardId/cards/bulk)', () 
     } finally {
       (prisma as unknown as { $transaction: typeof prisma.$transaction }).$transaction = originalTx;
     }
+  });
+
+  it('handles UNASSIGN random UUID, WORKSPACE_FROZEN, self-assign without notification, and strict schema', async () => {
+    const { owner, workspace, board, todo } = await createFixture();
+    const c1 = await createCard(owner.accessToken, todo.id, 'Minor coverage card');
+
+    // Unknown action & strict extra key rejected with 400
+    const badAction = await call(`/boards/${board.id}/cards/bulk`, 'PATCH', owner.accessToken, {
+      action: 'DELETE_ALL',
+      items: [{ cardId: c1.id, updatedAt: c1.updatedAt }],
+    });
+    assert.equal(badAction.status, 400);
+
+    const extraKey = await call(`/boards/${board.id}/cards/bulk`, 'PATCH', owner.accessToken, {
+      action: 'PRIORITY',
+      priority: 'HIGH',
+      extra: true,
+      items: [{ cardId: c1.id, updatedAt: c1.updatedAt }],
+    });
+    assert.equal(extraKey.status, 400);
+
+    // UNASSIGN non-member / random UUID returns skipped: true (Task 1 Ruling)
+    const unassignUnknown = await call(`/boards/${board.id}/cards/bulk`, 'PATCH', owner.accessToken, {
+      action: 'UNASSIGN',
+      userId: randomUUID(),
+      items: [{ cardId: c1.id, updatedAt: c1.updatedAt }],
+    });
+    assert.equal(unassignUnknown.status, 200);
+    assert.equal(unassignUnknown.body.data.succeeded[0].skipped, true);
+
+    // Self-assign creates 0 notifications and 0 user realtime emits
+    userEvents.length = 0;
+    const selfAssign = await call(`/boards/${board.id}/cards/bulk`, 'PATCH', owner.accessToken, {
+      action: 'ASSIGN',
+      userId: owner.user.id,
+      items: [{ cardId: c1.id, updatedAt: c1.updatedAt }],
+    });
+    assert.equal(selfAssign.status, 200);
+    assert.equal(selfAssign.body.data.succeeded[0].skipped, undefined);
+    const selfNotifs = await prisma.notification.findMany({
+      where: { userId: owner.user.id, boardId: board.id },
+    });
+    assert.equal(selfNotifs.length, 0);
+    assert.equal(userEvents.filter((e) => e.userId === owner.user.id).length, 0);
+
+    // Frozen workspace rejects with 403 WORKSPACE_FROZEN
+    await prisma.workspace.update({ where: { id: workspace.id }, data: { isFrozen: true } });
+    const frozenRes = await call(`/boards/${board.id}/cards/bulk`, 'PATCH', owner.accessToken, {
+      action: 'ARCHIVE',
+      items: [{ cardId: c1.id, updatedAt: selfAssign.body.data.succeeded[0].updatedAt }],
+    });
+    assert.equal(frozenRes.status, 403);
+    assert.equal(frozenRes.body.error.code, 'WORKSPACE_FROZEN');
   });
 });

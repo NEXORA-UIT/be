@@ -215,7 +215,10 @@ export async function bulkUpdateCards(
           boardId,
           cardId: item.cardId,
           action: input.action,
-          error,
+          errorName: error instanceof Error ? error.name : 'UnknownError',
+          ...(typeof error === 'object' && error !== null && 'code' in error
+            ? { errorCode: String((error as { code?: unknown }).code) }
+            : {}),
         });
         failed.push({
           cardId: item.cardId,
