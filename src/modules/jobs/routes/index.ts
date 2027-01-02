@@ -43,14 +43,17 @@ function parseJobId(raw: unknown): string {
 }
 
 async function tryRemoveBullMqJob(job: { id: string; type: string; targetId: string | null }) {
-  const candidates = [
-    { queue: getWikiConvertQueue(), id: `wiki-convert-${job.id}` },
-    { queue: getAiBackgroundJobsQueue(), id: `ai-job-${job.id}` },
-    ...(job.targetId
-      ? [{ queue: getWikiReindexQueue(), id: `wiki-reindex-${job.targetId}` }]
-      : []),
-    { queue: getWikiStaleCheckQueue(), id: `wiki-stale-${job.id}` },
-  ];
+  const candidates: Array<{ queue: ReturnType<typeof getWikiConvertQueue>; id: string }> = [];
+
+  if (job.type === 'WIKI_CONVERT') {
+    candidates.push({ queue: getWikiConvertQueue(), id: `wiki-convert-${job.id}` });
+  } else if (job.type === 'WIKI_REINDEX' && job.targetId) {
+    candidates.push({ queue: getWikiReindexQueue(), id: `wiki-reindex-${job.targetId}` });
+  } else if (job.type === 'WIKI_STALE_CHECK') {
+    candidates.push({ queue: getWikiStaleCheckQueue(), id: `wiki-stale-${job.id}` });
+  } else {
+    candidates.push({ queue: getAiBackgroundJobsQueue(), id: `ai-job-${job.id}` });
+  }
 
   await Promise.all(
     candidates.map(async ({ queue, id }) => {
