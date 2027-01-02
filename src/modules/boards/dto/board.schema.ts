@@ -53,6 +53,15 @@ export const FUNCTIONAL_ROLES = [
 export type FunctionalRole = (typeof FUNCTIONAL_ROLES)[number];
 
 export const createBoardSchema = z.strictObject({
+  templateColumns: z
+    .array(
+      z.strictObject({
+        name: z.string().trim().min(1).max(100),
+        category: z.enum(['TODO', 'IN_PROGRESS', 'DONE']),
+      }),
+    )
+    .max(30)
+    .optional(),
   name: boardNameSchema,
   description: descriptionSchema.optional(),
   coverColor: coverColorSchema.nullable().optional(),
@@ -63,7 +72,7 @@ export const createBoardSchema = z.strictObject({
 });
 
 export const updateBoardSchema = createBoardSchema
-  .omit({ pmId: true })
+  .omit({ pmId: true, templateColumns: true })
   .partial()
   .refine((input) => Object.keys(input).length > 0, 'Phải có ít nhất một trường cần cập nhật');
 
