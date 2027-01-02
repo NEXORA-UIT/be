@@ -115,6 +115,39 @@ describe('Board and List REST flows', () => {
     );
   });
 
+  it('uses explicit template columns atomically, including an empty board', async () => {
+    const owner = await createActor('owner');
+    const workspace = await createWorkspaceFor(owner.user.id);
+    const path = `/workspaces/${workspace.id}/boards`;
+    for (const templateColumns of [
+      [],
+      [
+        { name: 'Ready', category: 'TODO' },
+        { name: 'Approved', category: 'DONE' },
+      ],
+    ]) {
+      const response = await call(path, 'POST', owner.accessToken, {
+        name: 'Template ' + templateColumns.length,
+        templateColumns,
+      });
+      assert.equal(response.status, 201);
+      const lists = await prisma.list.findMany({
+        where: { boardId: response.body.data.id },
+        orderBy: { position: 'asc' },
+      });
+      assert.deepEqual(
+        lists.map(({ name, statusGroup }) => ({ name, category: statusGroup })),
+        templateColumns,
+      );
+    }
+    const invalid = await call(path, 'POST', owner.accessToken, {
+      name: 'Invalid template',
+      templateColumns: [{ name: ' ', category: 'TODO' }],
+    });
+    assert.equal(invalid.status, 400);
+    assert.equal(await prisma.board.count({ where: { workspaceId: workspace.id } }), 2);
+  });
+
   it('creates a board with its owner as default PM and three status lists atomically', async () => {
     const owner = await createActor('owner');
     const workspace = await createWorkspaceFor(owner.user.id);

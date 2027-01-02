@@ -110,7 +110,14 @@ export async function createBoard(userId: string, workspaceId: string, input: Cr
             appointmentProvenance: AppointmentProvenance.RECORDED,
           },
         },
-        lists: { create: DEFAULT_LISTS },
+        lists: {
+          create:
+            input.templateColumns?.map(({ name, category }, position) => ({
+              name,
+              statusGroup: category,
+              position,
+            })) ?? DEFAULT_LISTS,
+        },
       },
       include: { memberships: { where: { role: BoardRole.PM }, select: { userId: true } } },
     });
@@ -259,7 +266,9 @@ export async function deleteArchivedBoard(
     const boardMediaStorageKeys = [board.coverStorageKey, board.backgroundStorageKey].filter(
       (key): key is string => Boolean(key),
     );
-    const mergedStorageKeys = [...new Set([...attachmentStorageKeys, ...documentStorageKeys, ...boardMediaStorageKeys])];
+    const mergedStorageKeys = [
+      ...new Set([...attachmentStorageKeys, ...documentStorageKeys, ...boardMediaStorageKeys]),
+    ];
     for (const storageKey of mergedStorageKeys) {
       try {
         assertValidAttachmentStorageKey(storageKey);
