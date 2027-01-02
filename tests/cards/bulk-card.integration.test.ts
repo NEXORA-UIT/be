@@ -544,4 +544,78 @@ describe('Bulk Card Actions REST flows (PATCH /boards/:boardId/cards/bulk)', () 
     assert.equal(frozenRes.status, 403);
     assert.equal(frozenRes.body.error.code, 'WORKSPACE_FROZEN');
   });
+
+  it('normalizes UUID casing before dedup and same-list/self-assign checks without mutating cards', async () => {
+    const { owner, board, todo } = await createFixture();
+    const c1 = await createCard(owner.accessToken, todo.id, 'UUID casing card', 'LOW');
+    const c1Before = await prisma.card.findUniqueOrThrow({ where: { id: c1.id } });
+
+    // 1. Duplicate cardId differing only by case must be rejected with 400 before any mutation.
+    const caseDupe = await call(`/boards/${board.id}/cards/bulk`, 'PATCH', owner.accessToken, {
+      action: 'PRIORITY',
+      priority: 'URGENT',
+      items: [
+        { cardId: c1.id.toLowerCase(), updatedAt: c1.updatedAt },
+        { cardId: c1.id.toUpperCase(), updatedAt: c1.updatedAt },
+      ],
+    });
+    assert.equal(caseDupe.status, 400, JSON.stringify(caseDupe.body));
+    const c1AfterDupe = await prisma.card.findUniqueOrThrow({ where: { id: c1.id } });
+    assert.equal(c1AfterDupe.priority, c1Before.priority);
+    assert.equal(c1AfterDupe.updatedAt.getTime(), c1Before.updatedAt.getTime());
+
+    // 2. MOVE to the same list using uppercase UUIDs (boardId, targetListId, cardId) must skip without moving.
+    boardEvents.length = 0;
+    const sameListUpper = await call(
+      `/boards/${board.id.toUpperCase()}/cards/bulk`,
+      'PATCH',
+      owner.accessToken,
+      {
+        action: 'MOVE',
+        targetListId: todo.id.toUpperCase(),
+        items: [{ cardId: c1.id.toUpperCase(), updatedAt: c1.updatedAt }],
+      },
+    );
+    assert.equal(sameListUpper.status, 200, JSON.stringify(sameListUpper.body));
+    assert.equal(sameListUpper.body.data.succeeded.length, 1);
+    assert.equal(sameListUpper.body.data.succeeded[0].cardId, c1.id.toLowerCase());
+    assert.equal(sameListUpper.body.data.succeeded[0].skipped, true);
+    assert.equal(sameListUpper.body.data.failed.length, 0);
+    const c1AfterMove = await prisma.card.findUniqueOrThrow({ where: { id: c1.id } });
+    assert.equal(c1AfterMove.position, c1Before.position);
+    assert.equal(c1AfterMove.updatedAt.getTime(), c1Before.updatedAt.getTime());
+    assert.equal(boardEvents.filter((e) => e.boardId === board.id).length, 0);
+
+    // 3. Direct service call with uppercase targetListId/boardId/cardId also skips without mutating.
+    const directMove = await bulkUpdateCards(owner.user.id, board.id.toUpperCase(), {
+      action: 'MOVE',
+      targetListId: todo.id.toUpperCase(),
+      items: [{ cardId: c1.id.toUpperCase(), updatedAt: new Date(c1.updatedAt) }],
+    });
+    assert.equal(directMove.succeeded.length, 1);
+    assert.equal(directMove.succeeded[0].skipped, true);
+    assert.equal(directMove.succeeded[0].cardId, c1.id.toLowerCase());
+    const c1AfterDirect = await prisma.card.findUniqueOrThrow({ where: { id: c1.id } });
+    assert.equal(c1AfterDirect.position, c1Before.position);
+    assert.equal(c1AfterDirect.updatedAt.getTime(), c1Before.updatedAt.getTime());
+
+    // 4. Self-assign with uppercase userId creates 0 notifications and 0 user realtime emits.
+    userEvents.length = 0;
+    const selfAssignUpper = await call(
+      `/boards/${board.id}/cards/bulk`,
+      'PATCH',
+      owner.accessToken,
+      {
+        action: 'ASSIGN',
+        userId: owner.user.id.toUpperCase(),
+        items: [{ cardId: c1.id, updatedAt: c1.updatedAt }],
+      },
+    );
+    assert.equal(selfAssignUpper.status, 200, JSON.stringify(selfAssignUpper.body));
+    const selfNotifs = await prisma.notification.findMany({
+      where: { userId: owner.user.id, boardId: board.id },
+    });
+    assert.equal(selfNotifs.length, 0);
+    assert.equal(userEvents.filter((e) => e.userId === owner.user.id).length, 0);
+  });
 });

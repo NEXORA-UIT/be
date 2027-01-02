@@ -47,15 +47,21 @@ export async function bulkUpdateCards(
   boardId: string,
   input: BulkUpdateCardsDto,
 ): Promise<BulkUpdateCardsResult> {
+  const normalizedBoardId = boardId.toLowerCase();
+  const normalizedActorId = userId.toLowerCase();
+
   // Pre-flight board write access & action-level target checks (fail fast before looping).
   await runBoardTransaction(async (transaction) => {
-    await requireBoardWriteAccessInTransaction(transaction, userId, boardId);
+    await requireBoardWriteAccessInTransaction(transaction, normalizedActorId, normalizedBoardId);
     if (input.action === 'MOVE') {
-      const destination = await findCardList(transaction, input.targetListId);
-      if (!destination || destination.boardId !== boardId) throw accessErrors.notFound('List');
+      const normalizedTargetListId = input.targetListId.toLowerCase();
+      const destination = await findCardList(transaction, normalizedTargetListId);
+      if (!destination || destination.boardId.toLowerCase() !== normalizedBoardId) {
+        throw accessErrors.notFound('List');
+      }
       if (destination.archivedAt) throw accessErrors.archived();
     } else if (input.action === 'ASSIGN') {
-      await requireBoardAssignee(transaction, input.userId, boardId);
+      await requireBoardAssignee(transaction, input.userId.toLowerCase(), normalizedBoardId);
     }
   });
 
@@ -65,10 +71,15 @@ export async function bulkUpdateCards(
 
   // Sequential per-card transactions preserve ordering and avoid self-inflicted P2034 contention.
   for (const item of input.items) {
+    const normalizedCardId = item.cardId.toLowerCase();
     try {
       const outcome = await runBoardTransaction(async (transaction) => {
-        await requireBoardWriteAccessInTransaction(transaction, userId, boardId);
-        const card = await findCardById(transaction, item.cardId, boardId);
+        await requireBoardWriteAccessInTransaction(
+          transaction,
+          normalizedActorId,
+          normalizedBoardId,
+        );
+        const card = await findCardById(transaction, normalizedCardId, normalizedBoardId);
         if (!card) throw accessErrors.notFound('Card');
 
         if (input.action === 'ARCHIVE') {
@@ -83,27 +94,30 @@ export async function bulkUpdateCards(
         }
 
         if (input.action === 'MOVE') {
-          if (card.listId === input.targetListId) {
+          const normalizedTargetListId = input.targetListId.toLowerCase();
+          if (card.listId.toLowerCase() === normalizedTargetListId) {
             return { cardId: card.id, updatedAt: card.updatedAt.toISOString(), skipped: true };
           }
-          const destination = await findCardList(transaction, input.targetListId);
-          if (!destination || destination.boardId !== boardId) throw accessErrors.notFound('List');
+          const destination = await findCardList(transaction, normalizedTargetListId);
+          if (!destination || destination.boardId.toLowerCase() !== normalizedBoardId) {
+            throw accessErrors.notFound('List');
+          }
           if (destination.archivedAt) throw accessErrors.archived();
           if (destination.statusGroup === 'DONE' && card.list.statusGroup !== 'DONE') {
             await assertCardCanEnterDone(transaction, card.id);
           }
-          const position = await nextCardPosition(transaction, input.targetListId);
+          const position = await nextCardPosition(transaction, normalizedTargetListId);
           const updatedAt = nextMonotonicTimestamp(card.updatedAt);
           await transaction.card.update({
             where: { id: card.id },
-            data: { listId: input.targetListId, position, updatedAt },
+            data: { listId: normalizedTargetListId, position, updatedAt },
           });
           await writeActivity(transaction, {
-            boardId,
+            boardId: normalizedBoardId,
             cardId: card.id,
-            actorId: userId,
+            actorId: normalizedActorId,
             action: 'CARD_MOVED',
-            details: { fromListId: card.listId, toListId: input.targetListId, bulk: true },
+            details: { fromListId: card.listId, toListId: normalizedTargetListId, bulk: true },
           });
           return { cardId: card.id, updatedAt: updatedAt.toISOString() };
         }
@@ -118,9 +132,9 @@ export async function bulkUpdateCards(
             data: { priority: input.priority, updatedAt },
           });
           await writeActivity(transaction, {
-            boardId,
+            boardId: normalizedBoardId,
             cardId: card.id,
-            actorId: userId,
+            actorId: normalizedActorId,
             action: 'CARD_UPDATED',
             details: { fields: ['priority'], bulk: true },
           });
@@ -128,32 +142,33 @@ export async function bulkUpdateCards(
         }
 
         if (input.action === 'ASSIGN') {
-          await requireBoardAssignee(transaction, input.userId, boardId);
+          const normalizedTargetUserId = input.userId.toLowerCase();
+          await requireBoardAssignee(transaction, normalizedTargetUserId, normalizedBoardId);
           const existing = await transaction.cardAssignment.findUnique({
-            where: { cardId_userId: { cardId: card.id, userId: input.userId } },
+            where: { cardId_userId: { cardId: card.id, userId: normalizedTargetUserId } },
           });
           if (existing) {
             return { cardId: card.id, updatedAt: card.updatedAt.toISOString(), skipped: true };
           }
           await transaction.cardAssignment.create({
-            data: { cardId: card.id, userId: input.userId },
+            data: { cardId: card.id, userId: normalizedTargetUserId },
           });
           const updatedAt = nextMonotonicTimestamp(card.updatedAt);
           await transaction.card.update({ where: { id: card.id }, data: { updatedAt } });
           await writeActivity(transaction, {
-            boardId,
+            boardId: normalizedBoardId,
             cardId: card.id,
-            actorId: userId,
+            actorId: normalizedActorId,
             action: 'CARD_ASSIGNED',
-            details: { userId: input.userId, bulk: true },
+            details: { userId: normalizedTargetUserId, bulk: true },
           });
           let notified = false;
-          if (input.userId !== userId) {
+          if (normalizedTargetUserId !== normalizedActorId) {
             await transaction.notification.create({
               data: {
-                userId: input.userId,
-                actorId: userId,
-                boardId,
+                userId: normalizedTargetUserId,
+                actorId: normalizedActorId,
+                boardId: normalizedBoardId,
                 cardId: card.id,
                 type: 'CARD_ASSIGNED',
                 message: `You were assigned to ${card.cardKey}`,
@@ -165,8 +180,9 @@ export async function bulkUpdateCards(
         }
 
         if (input.action === 'UNASSIGN') {
+          const normalizedTargetUserId = input.userId.toLowerCase();
           const removed = await transaction.cardAssignment.deleteMany({
-            where: { cardId: card.id, userId: input.userId },
+            where: { cardId: card.id, userId: normalizedTargetUserId },
           });
           if (removed.count === 0) {
             return { cardId: card.id, updatedAt: card.updatedAt.toISOString(), skipped: true };
@@ -174,11 +190,11 @@ export async function bulkUpdateCards(
           const updatedAt = nextMonotonicTimestamp(card.updatedAt);
           await transaction.card.update({ where: { id: card.id }, data: { updatedAt } });
           await writeActivity(transaction, {
-            boardId,
+            boardId: normalizedBoardId,
             cardId: card.id,
-            actorId: userId,
+            actorId: normalizedActorId,
             action: 'CARD_UNASSIGNED',
-            details: { userId: input.userId, bulk: true },
+            details: { userId: normalizedTargetUserId, bulk: true },
           });
           return { cardId: card.id, updatedAt: updatedAt.toISOString() };
         }
@@ -190,9 +206,9 @@ export async function bulkUpdateCards(
           data: { archivedAt: new Date(), updatedAt },
         });
         await writeActivity(transaction, {
-          boardId,
+          boardId: normalizedBoardId,
           cardId: card.id,
-          actorId: userId,
+          actorId: normalizedActorId,
           action: 'CARD_ARCHIVED',
           details: { bulk: true },
         });
@@ -209,11 +225,11 @@ export async function bulkUpdateCards(
       });
     } catch (error) {
       if (error instanceof AppError) {
-        failed.push({ cardId: item.cardId, code: error.code, message: error.message });
+        failed.push({ cardId: normalizedCardId, code: error.code, message: error.message });
       } else {
         console.error('[bulkUpdateCards] unexpected error', {
-          boardId,
-          cardId: item.cardId,
+          boardId: normalizedBoardId,
+          cardId: normalizedCardId,
           action: input.action,
           errorName: error instanceof Error ? error.name : 'UnknownError',
           ...(typeof error === 'object' && error !== null && 'code' in error
@@ -221,7 +237,7 @@ export async function bulkUpdateCards(
             : {}),
         });
         failed.push({
-          cardId: item.cardId,
+          cardId: normalizedCardId,
           code: 'INTERNAL_ERROR',
           message: 'Không thể cập nhật Card',
         });
@@ -231,22 +247,26 @@ export async function bulkUpdateCards(
 
   if (succeeded.some((entry) => !entry.skipped)) {
     try {
-      await emitBoardChange(boardId, CHANGE_BY_ACTION[input.action]);
+      await emitBoardChange(normalizedBoardId, CHANGE_BY_ACTION[input.action]);
     } catch (error) {
       console.error('[bulkUpdateCards] failed to emit board change', {
-        boardId,
+        boardId: normalizedBoardId,
         action: input.action,
         errorName: error instanceof Error ? error.name : 'UnknownError',
       });
     }
   }
-  if (input.action === 'ASSIGN' && createdNotification && input.userId !== userId) {
+  if (
+    input.action === 'ASSIGN' &&
+    createdNotification &&
+    input.userId.toLowerCase() !== normalizedActorId
+  ) {
     try {
-      emitUserChange(input.userId, 'notifications');
+      emitUserChange(input.userId.toLowerCase(), 'notifications');
     } catch (error) {
       console.error('[bulkUpdateCards] failed to emit user notification', {
-        boardId,
-        userId: input.userId,
+        boardId: normalizedBoardId,
+        userId: input.userId.toLowerCase(),
         errorName: error instanceof Error ? error.name : 'UnknownError',
       });
     }
