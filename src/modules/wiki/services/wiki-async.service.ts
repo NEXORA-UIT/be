@@ -105,6 +105,7 @@ function notifyWikiIndex(page: {
 function notifyAsyncJob(job: {
   id: string;
   workspaceId: string;
+  createdBy: string;
   boardId: string | null;
   type: string;
   status: AsyncJobStatus;
@@ -116,6 +117,7 @@ function notifyAsyncJob(job: {
   emitAiJobUpdated({
     jobId: job.id,
     workspaceId: job.workspaceId,
+    createdBy: job.createdBy,
     boardId: job.boardId,
     type: job.type,
     status: job.status,
@@ -216,8 +218,8 @@ export async function processWikiReindexJob(
 }
 
 export async function processWikiConvertJob(data: WikiConvertJobData) {
-  const runningJob = await prisma.asyncJobRun.update({
-    where: { id: data.jobRunId },
+  const claimed = await prisma.asyncJobRun.updateMany({
+    where: { id: data.jobRunId, status: { in: [AsyncJobStatus.QUEUED, AsyncJobStatus.RUNNING] } },
     data: {
       status: AsyncJobStatus.RUNNING,
       progress: 15,
@@ -225,6 +227,8 @@ export async function processWikiConvertJob(data: WikiConvertJobData) {
       error: null,
     },
   });
+  if (!claimed.count) return { skipped: true, reason: 'JOB_CANCELLED_OR_TERMINAL' };
+  const runningJob = await prisma.asyncJobRun.findUniqueOrThrow({ where: { id: data.jobRunId } });
   notifyAsyncJob(runningJob);
 
   try {
@@ -262,7 +266,7 @@ export async function processWikiConvertJob(data: WikiConvertJobData) {
       data: { progress: 60 },
     });
 
-    const createdPage = await prisma.$transaction(async (tx) => {
+    const { page: createdPage, completedJob } = await prisma.$transaction(async (tx) => {
       let chosenSlug: string | undefined;
       for (let attempt = 0; ; attempt++) {
         const candidate = buildUniqueSlug(baseSlug, attempt);
@@ -314,22 +318,20 @@ export async function processWikiConvertJob(data: WikiConvertJobData) {
         contentMarkdown: page.contentMarkdown,
       });
 
-      return page;
-    });
-
-    const completedJob = await prisma.asyncJobRun.update({
-      where: { id: data.jobRunId },
-      data: {
-        status: AsyncJobStatus.COMPLETED,
-        progress: 100,
-        resultJson: {
-          pageId: createdPage.id,
-          slug: createdPage.slug,
-          title: createdPage.title,
+      const completedCount = await tx.asyncJobRun.updateMany({
+        where: { id: data.jobRunId, status: AsyncJobStatus.RUNNING },
+        data: {
+          status: AsyncJobStatus.COMPLETED,
+          progress: 100,
+          resultJson: { pageId: page.id, slug: page.slug, title: page.title },
+          completedAt: new Date(),
+          error: null,
         },
-        completedAt: new Date(),
-        error: null,
-      },
+      });
+      if (!completedCount.count) throw new Error('Wiki conversion job was cancelled');
+      const completed = await tx.asyncJobRun.findUniqueOrThrow({ where: { id: data.jobRunId } });
+
+      return { page, completedJob: completed };
     });
     notifyAsyncJob(completedJob);
 
@@ -343,15 +345,15 @@ export async function processWikiConvertJob(data: WikiConvertJobData) {
     return { pageId: createdPage.id, slug: createdPage.slug, title: createdPage.title };
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Document conversion failed';
-    const failedJob = await prisma.asyncJobRun.update({
-      where: { id: data.jobRunId },
+    const failedCount = await prisma.asyncJobRun.updateMany({
+      where: { id: data.jobRunId, status: AsyncJobStatus.RUNNING },
       data: {
         status: AsyncJobStatus.FAILED,
         error: message,
         completedAt: new Date(),
       },
     });
-    notifyAsyncJob(failedJob);
+    if (failedCount.count) notifyAsyncJob(await prisma.asyncJobRun.findUniqueOrThrow({ where: { id: data.jobRunId } }));
     throw error;
   }
 }

@@ -14,6 +14,7 @@ import { accessErrors } from '../../../shared/authorization/access.errors.js';
 import { requireWorkspaceAccess } from '../../../shared/authorization/access.service.js';
 import { AppError } from '../../../shared/errors/app.error.js';
 import { ERROR_CODE } from '../../../shared/errors/error-code.js';
+import { canReadWikiPage, loadUserWikiContext } from '../../wiki/services/wiki-rbac.service.js';
 
 const uuidSchema = z.string().uuid();
 const listJobsQuerySchema = z.object({
@@ -42,15 +43,19 @@ function parseJobId(raw: unknown): string {
   return parsed.data;
 }
 
-async function tryRemoveBullMqJob(job: { id: string; type: string; targetId: string | null }) {
+async function tryRemoveBullMqJob(job: { id: string; workspaceId: string; type: string; targetId: string | null }) {
   const candidates: Array<{ queue: ReturnType<typeof getWikiConvertQueue>; id: string }> = [];
 
   if (job.type === 'WIKI_CONVERT') {
     candidates.push({ queue: getWikiConvertQueue(), id: `wiki-convert-${job.id}` });
   } else if (job.type === 'WIKI_REINDEX' && job.targetId) {
-    candidates.push({ queue: getWikiReindexQueue(), id: `wiki-reindex-${job.targetId}` });
+    const jobs = await getWikiReindexQueue().getJobs(['waiting', 'delayed']);
+    await Promise.all(jobs.filter((candidate) => candidate.data.pageId === job.targetId).map((candidate) => candidate.remove().catch(() => undefined)));
+    return;
   } else if (job.type === 'WIKI_STALE_CHECK') {
-    candidates.push({ queue: getWikiStaleCheckQueue(), id: `wiki-stale-${job.id}` });
+    const jobs = await getWikiStaleCheckQueue().getJobs(['waiting', 'delayed']);
+    await Promise.all(jobs.filter((candidate) => candidate.data.workspaceId === job.workspaceId && (!job.targetId || candidate.data.cardId === job.targetId || candidate.data.boardId === job.targetId)).map((candidate) => candidate.remove().catch(() => undefined)));
+    return;
   } else {
     candidates.push({ queue: getAiBackgroundJobsQueue(), id: `ai-job-${job.id}` });
   }
@@ -114,7 +119,13 @@ jobsRouter.get('/jobs', requireAuth, async (request: Request, response: Response
       take: limit,
     });
 
-    response.status(200).json({ success: true, data: jobs });
+    const ctx = await loadUserWikiContext(userId, workspaceId, access.role);
+    const visibleJobs = await Promise.all(jobs.map(async (candidate) => {
+      if (candidate.type !== 'AUTO_WIKI_DIFF' || !candidate.targetId || isOwner) return candidate;
+      const page = await prisma.wikiPage.findFirst({ where: { id: candidate.targetId, workspaceId, deletedAt: null } });
+      return page && canReadWikiPage(page, ctx) ? candidate : null;
+    }));
+    response.status(200).json({ success: true, data: visibleJobs.filter(Boolean) });
     return;
   }
 
@@ -162,6 +173,12 @@ jobsRouter.get('/jobs/:jobId', requireAuth, async (request: Request, response: R
     if (!boardMember) throw accessErrors.forbidden();
   }
 
+  if (job.type === 'AUTO_WIKI_DIFF' && job.targetId && !isOwner) {
+    const ctx = await loadUserWikiContext(userId, job.workspaceId, access.role);
+    const page = await prisma.wikiPage.findFirst({ where: { id: job.targetId, workspaceId: job.workspaceId, deletedAt: null } });
+    if (!page || !canReadWikiPage(page, ctx)) throw accessErrors.forbidden();
+  }
+
   response.status(200).json({ success: true, data: job });
 });
 
@@ -207,6 +224,7 @@ jobsRouter.post(
     emitAiJobUpdated({
       jobId: updated.id,
       workspaceId: updated.workspaceId,
+      createdBy: updated.createdBy,
       boardId: updated.boardId,
       type: updated.type,
       status: updated.status,

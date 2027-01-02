@@ -1321,17 +1321,20 @@ export async function decideProposal(
       txOut.result &&
       typeof txOut.result === 'object' &&
       'pageId' in txOut.result &&
-      'workspaceId' in txOut.result
+      'workspaceId' in txOut.result &&
+      'version' in txOut.result
     ) {
       const r = txOut.result as {
         pageId: string;
         workspaceId: string;
         boardId?: string | null;
+        version: number;
       };
       safeEnqueueWikiReindex({
         pageId: r.pageId,
         workspaceId: r.workspaceId,
         boardId: r.boardId ?? null,
+        version: r.version,
       });
     }
     await broadcastAiProposalUpdated(boardId, existing.requestedBy, {

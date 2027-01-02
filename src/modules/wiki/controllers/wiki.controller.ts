@@ -1,4 +1,5 @@
 import type { Request, Response } from 'express';
+import { z } from 'zod';
 import { AppError } from '../../../shared/errors/app.error.js';
 import { ERROR_CODE } from '../../../shared/errors/error-code.js';
 import {
@@ -191,30 +192,16 @@ export async function triggerWikiStaleCheckController(request: Request, response
 export async function queryWikiRagController(request: Request, response: Response) {
   const userId = getAuthUserId(request);
   const wsId = parseUuidParam(request.params.wsId, 'wsId');
-  const body = (request.body ?? {}) as {
-    question?: unknown;
-    pageId?: unknown;
-    boardId?: unknown;
-    topK?: unknown;
-  };
-  const question = typeof body.question === 'string' ? body.question.trim() : '';
-  if (!question || question.length > 4000) {
-    throw new AppError(400, ERROR_CODE.validation, 'Question must be between 1 and 4000 characters');
-  }
-  const pageId =
-    typeof body.pageId === 'string' && body.pageId.trim()
-      ? parseUuidParam(body.pageId, 'pageId')
-      : undefined;
-  const boardId =
-    typeof body.boardId === 'string' && body.boardId.trim()
-      ? parseUuidParam(body.boardId, 'boardId')
-      : undefined;
-  const topK =
-    typeof body.topK === 'number' && Number.isInteger(body.topK) && body.topK >= 1 && body.topK <= 20
-      ? body.topK
-      : undefined;
-
-  const data = await queryWikiRagWithScope(userId, wsId, { question, pageId, boardId, topK });
+  const bodySchema = z.strictObject({
+    question: z.string().trim().min(1).max(4000),
+    pageId: z.string().uuid().optional(),
+    boardId: z.string().uuid().optional(),
+    topK: z.number().int().min(1).max(20).optional(),
+  });
+  const parsed = bodySchema.safeParse(request.body ?? {});
+  if (!parsed.success) throw new AppError(400, ERROR_CODE.validation, 'Invalid Wiki RAG query');
+  const body = parsed.data;
+  const data = await queryWikiRagWithScope(userId, wsId, body);
   response.status(200).json({ success: true, data });
 }
 
@@ -238,13 +225,16 @@ export async function decideWikiProposalController(request: Request, response: R
   const userId = getAuthUserId(request);
   const wsId = parseUuidParam(request.params.wsId, 'wsId');
   const proposalId = parseUuidParam(request.params.proposalId, 'proposalId');
-  const body = (request.body ?? {}) as {
-    decision?: unknown;
-    editedPayload?: { title?: string; proposedContentMarkdown?: string };
-  };
-  if (body.decision !== 'APPROVE' && body.decision !== 'REJECT') {
-    throw new AppError(400, ERROR_CODE.validation, 'decision must be APPROVE or REJECT');
-  }
+  const bodySchema = z.strictObject({
+    decision: z.enum(['APPROVE', 'REJECT']),
+    editedPayload: z.strictObject({
+      title: z.string().trim().min(1).max(200).optional(),
+      proposedContentMarkdown: z.string().max(250_000).optional(),
+    }).optional(),
+  });
+  const parsed = bodySchema.safeParse(request.body ?? {});
+  if (!parsed.success) throw new AppError(400, ERROR_CODE.validation, parsed.error.issues[0]?.message ?? 'Invalid proposal decision');
+  const body = parsed.data;
   const data = await decideWikiProposal(userId, wsId, proposalId, {
     decision: body.decision,
     editedPayload: body.editedPayload,

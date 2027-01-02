@@ -223,6 +223,17 @@ describe('wiki RAG scope, HITL Auto-Wiki diff, and /api/v1/jobs (real PostgreSQL
   });
 
   it('generates HITL UPDATE_WIKI_PAGE proposal without auto-overwriting, handles reject/approve/OCC', async () => {
+    const originalFetch = globalThis.fetch;
+    const originalAiServiceUrl = process.env.AI_SERVICE_URL;
+    process.env.AI_SERVICE_URL = 'http://ai.test';
+    globalThis.fetch = (async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { current_markdown?: string };
+      return new Response(JSON.stringify({
+        summary: 'Generated test proposal',
+        proposed_markdown: `${body.current_markdown ?? ''}\n\nCARD-777`,
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as typeof fetch;
+    try {
     const req = await requestAutoWikiUpdate(ownerId, workspaceId, boardAPageId);
     assert.equal(req.status, AsyncJobStatus.QUEUED);
 
@@ -291,6 +302,11 @@ describe('wiki RAG scope, HITL Auto-Wiki diff, and /api/v1/jobs (real PostgreSQL
         }),
       (err: any) => err?.status === 409,
     );
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (originalAiServiceUrl === undefined) delete process.env.AI_SERVICE_URL;
+      else process.env.AI_SERVICE_URL = originalAiServiceUrl;
+    }
   });
 
   it('tracks and cancels jobs via top-level /api/v1/jobs with strict RBAC', async () => {

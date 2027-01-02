@@ -9,7 +9,7 @@ export type BoardChangeEvent = {
 };
 
 export type AiProposalUpdatedPayload = {
-  boardId: string;
+  boardId: string | null;
   proposalId: string;
   status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'EXPIRED';
   actionType?: string;
@@ -30,6 +30,7 @@ export type WikiIndexUpdatedPayload = {
 export type AiJobUpdatedPayload = {
   jobId: string;
   workspaceId: string;
+  createdBy: string;
   boardId: string | null;
   type: string;
   status: 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';

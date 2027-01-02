@@ -1,6 +1,7 @@
 import { WorkspaceRole } from '@prisma/client';
 import { prisma } from '../../../infrastructure/database/prisma.js';
 import { accessErrors } from '../../../shared/authorization/access.errors.js';
+import { AppError } from '../../../shared/errors/app.error.js';
 import { requireWorkspaceAccess } from '../../../shared/authorization/access.service.js';
 import { canReadWikiPage, loadUserWikiContext } from './wiki-rbac.service.js';
 
@@ -28,6 +29,7 @@ export interface WikiRagCitation {
 export interface WikiRagQueryResult {
   answer: string;
   citations: WikiRagCitation[];
+  graphContext: Array<{ type: string; id: string; title: string; slug?: string | null; snippet?: string }>;
   scope: Pick<WikiRagScope, 'workspaceId' | 'accessibleBoardIds' | 'accessibleWikiPageIds'>;
 }
 
@@ -139,17 +141,16 @@ export async function queryWikiRagWithScope(
   });
 
   const aiServiceUrl = process.env.AI_SERVICE_URL?.trim();
-  const internalKey =
-    process.env.INTERNAL_SERVICE_KEY?.trim() || process.env.AI_INTERNAL_SECRET?.trim() || '';
+  const serviceKey = process.env.AI_SERVICE_API_KEY?.trim();
+  const internalKey = process.env.INTERNAL_SERVICE_KEY?.trim() || process.env.AI_INTERNAL_SECRET?.trim() || '';
 
   if (aiServiceUrl) {
+    try {
     const response = await fetch(`${aiServiceUrl.replace(/\/+$/, '')}/api/v1/wiki/rag/query`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        ...(internalKey
-          ? { 'X-Internal-Service-Key': internalKey, 'X-Internal-Secret': internalKey }
-          : {}),
+        ...(serviceKey ? { Authorization: `Bearer ${serviceKey}` } : internalKey ? { 'X-Internal-Service-Key': internalKey } : {}),
       },
       body: JSON.stringify({
         question: input.question,
@@ -163,13 +164,15 @@ export async function queryWikiRagWithScope(
       const payload = (await response.json().catch(() => ({}))) as {
         answer?: string;
         citations?: WikiRagCitation[];
-        data?: { answer?: string; citations?: WikiRagCitation[] };
+        graph_context?: WikiRagQueryResult['graphContext'];
+        data?: { answer?: string; citations?: WikiRagCitation[]; graph_context?: WikiRagQueryResult['graphContext'] };
       };
       const answer = payload.data?.answer ?? payload.answer ?? '';
       const rawCitations = payload.data?.citations ?? payload.citations ?? [];
       return {
         answer,
         citations: filterCitationsByScope(rawCitations, scope),
+        graphContext: payload.data?.graph_context ?? payload.graph_context ?? [],
         scope: {
           workspaceId: scope.workspaceId,
           accessibleBoardIds: scope.accessibleBoardIds,
@@ -177,12 +180,18 @@ export async function queryWikiRagWithScope(
         },
       };
     }
+    throw new AppError(502, 'AI_SERVICE_ERROR', `AI search service returned HTTP ${response.status}`);
+    } catch (error) {
+      if (error instanceof AppError) throw error;
+      throw new AppError(503, 'AI_SERVICE_UNAVAILABLE', 'AI search service is unavailable');
+    }
   }
 
   return {
     answer:
       'AI search service is currently unavailable. Please retry once the AI service is online.',
     citations: [],
+    graphContext: [],
     scope: {
       workspaceId: scope.workspaceId,
       accessibleBoardIds: scope.accessibleBoardIds,

@@ -73,11 +73,14 @@ export async function startWorkers() {
     AI_BACKGROUND_JOBS_QUEUE_NAME,
     async (job) => {
       if (job.data?.type === 'AUTO_WIKI_DIFF' && job.data?.payload?.pageId) {
+        if (typeof job.data?.payload?.requestedBy !== 'string' || !job.data.payload.requestedBy) {
+          throw new Error('AUTO_WIKI_DIFF job is missing requestedBy');
+        }
         return processAutoWikiDiffJob({
           jobRunId: job.data.jobRunId,
           workspaceId: job.data.workspaceId,
           pageId: String(job.data.payload.pageId),
-          requestedBy: String(job.data.payload.requestedBy),
+          requestedBy: job.data.payload.requestedBy,
         });
       }
       return processAiBackgroundJob(job.data);

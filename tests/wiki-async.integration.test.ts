@@ -230,9 +230,14 @@ describe('wiki-async integration (real PostgreSQL + Redis)', () => {
     const queued = await queue.getJob(manual.jobId);
     await queued?.remove().catch(() => undefined);
 
-    // Run processor directly (AI_SERVICE_URL unset -> graceful READY with estimated chunks)
+    // Simulate the AI service contract and use its actual chunk_count.
     const prevUrl = process.env.AI_SERVICE_URL;
-    delete process.env.AI_SERVICE_URL;
+    const prevFetch = globalThis.fetch;
+    process.env.AI_SERVICE_URL = 'http://ai.test';
+    globalThis.fetch = (async () => new Response(JSON.stringify({ page_id: page.id, chunk_count: 3, status: 'READY' }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    })) as typeof fetch;
     try {
       const result = await processWikiReindexJob({
         pageId: page.id,
@@ -240,8 +245,9 @@ describe('wiki-async integration (real PostgreSQL + Redis)', () => {
         boardId,
       });
       assert.equal(result.indexStatus, WikiIndexStatus.READY);
-      assert.ok((result.chunkCount ?? 0) >= 1);
+      assert.equal(result.chunkCount, 3);
     } finally {
+      globalThis.fetch = prevFetch;
       if (prevUrl !== undefined) process.env.AI_SERVICE_URL = prevUrl;
     }
   });

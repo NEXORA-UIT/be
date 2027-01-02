@@ -8,7 +8,7 @@ import {
 } from '@prisma/client';
 import { prisma } from '../../../infrastructure/database/prisma.js';
 import { enqueueAiBackgroundJob } from '../../../infrastructure/queue/queue.client.js';
-import { emitAiJobUpdated } from '../../../infrastructure/realtime/events.js';
+import { emitAiJobUpdated, emitAiProposalUpdated } from '../../../infrastructure/realtime/events.js';
 import { accessErrors } from '../../../shared/authorization/access.errors.js';
 import { requireWorkspaceAccess } from '../../../shared/authorization/access.service.js';
 import { AppError } from '../../../shared/errors/app.error.js';
@@ -38,6 +38,7 @@ export type AutoWikiDiffPayload = {
 function notifyAsyncJob(job: {
   id: string;
   workspaceId: string;
+  createdBy: string;
   boardId: string | null;
   type: string;
   status: AsyncJobStatus;
@@ -49,6 +50,7 @@ function notifyAsyncJob(job: {
   emitAiJobUpdated({
     jobId: job.id,
     workspaceId: job.workspaceId,
+    createdBy: job.createdBy,
     boardId: job.boardId,
     type: job.type,
     status: job.status,
@@ -105,8 +107,8 @@ export async function processAutoWikiDiffJob(data: {
   pageId: string;
   requestedBy: string;
 }) {
-  const running = await prisma.asyncJobRun.update({
-    where: { id: data.jobRunId },
+  const claimed = await prisma.asyncJobRun.updateMany({
+    where: { id: data.jobRunId, status: { in: [AsyncJobStatus.QUEUED, AsyncJobStatus.RUNNING] } },
     data: {
       status: AsyncJobStatus.RUNNING,
       progress: 20,
@@ -114,6 +116,8 @@ export async function processAutoWikiDiffJob(data: {
       error: null,
     },
   });
+  if (!claimed.count) return { skipped: true, reason: 'JOB_CANCELLED_OR_TERMINAL' };
+  const running = await prisma.asyncJobRun.findUniqueOrThrow({ where: { id: data.jobRunId } });
   notifyAsyncJob(running);
 
   try {
@@ -166,29 +170,33 @@ export async function processAutoWikiDiffJob(data: {
       }
     }
 
-    const summaryLines: string[] = [];
-    if (doneCards.length > 0) {
-      summaryLines.push('### Completed Linked Cards');
-      for (const card of doneCards) {
-        summaryLines.push(`- #${card.cardKey}: ${card.title}`);
-      }
+    const aiServiceUrl = process.env.AI_SERVICE_URL?.trim();
+    if (!aiServiceUrl) throw new Error('AI_SERVICE_URL is not configured; Auto-Wiki diff cannot run');
+    const serviceKey = process.env.AI_SERVICE_API_KEY?.trim();
+    const internalKey = process.env.INTERNAL_SERVICE_KEY?.trim() || process.env.AI_INTERNAL_SECRET?.trim();
+    const aiResponse = await fetch(`${aiServiceUrl.replace(/\/+$/, '')}/v1/wiki/propose-update`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(serviceKey ? { Authorization: `Bearer ${serviceKey}` } : internalKey ? { 'X-Internal-Service-Key': internalKey } : {}),
+      },
+      body: JSON.stringify({
+        page_title: page.title,
+        current_markdown: page.contentMarkdown,
+        completed_cards: doneCards.map((card) => ({ key: card.cardKey, title: card.title })),
+        merged_prs: mergedPrs.filter((pr) => {
+          try { return new URL(pr.url).protocol === 'https:'; } catch { return false; }
+        }).map((pr) => ({ title: pr.label, url: pr.url })),
+      }),
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!aiResponse.ok) throw new Error(`AI Wiki proposal service returned HTTP ${aiResponse.status}`);
+    const aiPayload = await aiResponse.json() as { summary?: string; proposed_markdown?: string };
+    if (typeof aiPayload.proposed_markdown !== 'string' || aiPayload.proposed_markdown.length > 250_000) {
+      throw new Error('AI Wiki proposal service returned an invalid proposed_markdown');
     }
-    if (mergedPrs.length > 0) {
-      summaryLines.push('### Linked Pull Requests');
-      for (const pr of mergedPrs) {
-        summaryLines.push(`- [${pr.label}](${pr.url})`);
-      }
-    }
-
-    const proposedContentMarkdown =
-      summaryLines.length > 0
-        ? `${page.contentMarkdown.trimEnd()}\n\n## Recent Completed Work\n\n${summaryLines.join('\n')}`
-        : `${page.contentMarkdown.trimEnd()}\n\n> Reviewed at ${new Date().toISOString()} — no newly completed linked items detected.`;
-
-    const diffSummary =
-      summaryLines.length > 0
-        ? `Added Recent Completed Work section (${doneCards.length} done card(s), ${mergedPrs.length} PR link(s))`
-        : 'Generated review note (no new completed linked cards/PRs found)';
+    const proposedContentMarkdown = aiPayload.proposed_markdown;
+    const diffSummary = aiPayload.summary?.slice(0, 10_000) || 'Generated Wiki update proposal';
 
     const payloadJson: AutoWikiDiffPayload = {
       pageId: page.id,
@@ -202,44 +210,45 @@ export async function processAutoWikiDiffJob(data: {
       linkedPrUrls: Array.from(prUrlSet),
     };
 
-    const proposal = await prisma.aiProposal.create({
-      data: {
-        workspaceId: page.workspaceId,
-        boardId: page.boardId,
-        requestedBy: data.requestedBy,
-        actionType: AiActionType.UPDATE_WIKI_PAGE,
-        status: AiProposalStatus.PENDING,
-        summary: `Update Wiki Page: ${page.title}`,
-        reason: diffSummary,
-        payloadJson,
-        expiresAt: new Date(Date.now() + PROPOSAL_TTL_MS),
-      },
-    });
-
-    const completed = await prisma.asyncJobRun.update({
-      where: { id: data.jobRunId },
-      data: {
-        status: AsyncJobStatus.COMPLETED,
-        progress: 100,
-        resultJson: {
-          proposalId: proposal.id,
-          pageId: page.id,
-          baseVersion: page.version,
+    const { proposal, completed } = await prisma.$transaction(async (tx) => {
+      const currentJob = await tx.asyncJobRun.findFirst({ where: { id: data.jobRunId, status: AsyncJobStatus.RUNNING } });
+      if (!currentJob) throw new Error('Auto-Wiki diff job was cancelled');
+      const created = await tx.aiProposal.create({
+        data: {
+          workspaceId: page.workspaceId,
+          boardId: page.boardId,
+          requestedBy: data.requestedBy,
+          actionType: AiActionType.UPDATE_WIKI_PAGE,
+          status: AiProposalStatus.PENDING,
+          summary: `Update Wiki Page: ${page.title}`,
+          reason: diffSummary,
+          payloadJson,
+          expiresAt: new Date(Date.now() + PROPOSAL_TTL_MS),
         },
-        completedAt: new Date(),
-        error: null,
-      },
+      });
+      const completedCount = await tx.asyncJobRun.updateMany({
+        where: { id: data.jobRunId, status: AsyncJobStatus.RUNNING },
+        data: {
+          status: AsyncJobStatus.COMPLETED,
+          progress: 100,
+          resultJson: { proposalId: created.id, pageId: page.id, baseVersion: page.version },
+          completedAt: new Date(),
+          error: null,
+        },
+      });
+      if (!completedCount.count) throw new Error('Auto-Wiki diff job was cancelled');
+      return { proposal: created, completed: await tx.asyncJobRun.findUniqueOrThrow({ where: { id: data.jobRunId } }) };
     });
     notifyAsyncJob(completed);
 
     return { proposalId: proposal.id, pageId: page.id, baseVersion: page.version };
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Auto-Wiki diff generation failed';
-    const failed = await prisma.asyncJobRun.update({
-      where: { id: data.jobRunId },
+    const failedCount = await prisma.asyncJobRun.updateMany({
+      where: { id: data.jobRunId, status: AsyncJobStatus.RUNNING },
       data: { status: AsyncJobStatus.FAILED, error: message, completedAt: new Date() },
     });
-    notifyAsyncJob(failed);
+    if (failedCount.count) notifyAsyncJob(await prisma.asyncJobRun.findUniqueOrThrow({ where: { id: data.jobRunId } }));
     throw error;
   }
 }
@@ -262,15 +271,11 @@ export async function listWikiPageProposals(
     where: {
       workspaceId,
       actionType: AiActionType.UPDATE_WIKI_PAGE,
+      payloadJson: { path: ['pageId'], equals: pageId },
     },
     orderBy: { createdAt: 'desc' },
-    take: 50,
   });
-
-  return proposals.filter((proposal) => {
-    const payload = proposal.payloadJson as { pageId?: string } | null;
-    return payload?.pageId === pageId;
-  });
+  return proposals;
 }
 
 export async function decideWikiProposal(
@@ -298,6 +303,13 @@ export async function decideWikiProposal(
     },
   });
   if (!proposal) throw accessErrors.notFound('Wiki proposal');
+  if (proposal.expiresAt <= new Date()) {
+    await prisma.aiProposal.updateMany({
+      where: { id: proposal.id, status: AiProposalStatus.PENDING, expiresAt: { lte: new Date() } },
+      data: { status: AiProposalStatus.EXPIRED },
+    });
+    throw new AppError(410, ERROR_CODE.conflict, 'Proposal has expired');
+  }
   if (proposal.status !== AiProposalStatus.PENDING) {
     throw new AppError(409, ERROR_CODE.conflict, `Proposal is already ${proposal.status}`);
   }
@@ -310,13 +322,22 @@ export async function decideWikiProposal(
     });
     if (page && !canWriteWikiPage(page, ctx)) throw accessErrors.forbidden();
 
-    const rejected = await prisma.aiProposal.update({
-      where: { id: proposal.id },
+    const rejectedCount = await prisma.aiProposal.updateMany({
+      where: { id: proposal.id, status: AiProposalStatus.PENDING, expiresAt: { gt: new Date() } },
       data: {
         status: AiProposalStatus.REJECTED,
         decidedBy: userId,
         decidedAt: new Date(),
       },
+    });
+    if (!rejectedCount.count) throw new AppError(409, ERROR_CODE.conflict, 'Proposal is no longer pending');
+    const rejected = await prisma.aiProposal.findUniqueOrThrow({ where: { id: proposal.id } });
+    emitAiProposalUpdated(proposal.requestedBy, {
+      boardId: proposal.boardId,
+      proposalId: proposal.id,
+      status: AiProposalStatus.REJECTED,
+      actionType: proposal.actionType,
+      decidedBy: userId,
     });
     return { proposal: rejected, page: null };
   }
@@ -378,8 +399,8 @@ export async function decideWikiProposal(
       contentMarkdown: updatedPage.contentMarkdown,
     });
 
-    const approvedProposal = await tx.aiProposal.update({
-      where: { id: proposal.id },
+    const approvedCount = await tx.aiProposal.updateMany({
+      where: { id: proposal.id, status: AiProposalStatus.PENDING, expiresAt: { gt: new Date() } },
       data: {
         status: AiProposalStatus.APPROVED,
         decidedBy: userId,
@@ -391,6 +412,8 @@ export async function decideWikiProposal(
         },
       },
     });
+    if (!approvedCount.count) throw new AppError(409, ERROR_CODE.conflict, 'Proposal is no longer pending');
+    const approvedProposal = await tx.aiProposal.findUniqueOrThrow({ where: { id: proposal.id } });
 
     return { proposal: approvedProposal, page: updatedPage };
   });
@@ -399,6 +422,15 @@ export async function decideWikiProposal(
     pageId: result.page.id,
     workspaceId: result.page.workspaceId,
     boardId: result.page.boardId,
+    version: result.page.version,
+  });
+
+  emitAiProposalUpdated(result.proposal.requestedBy, {
+    boardId: result.proposal.boardId,
+    proposalId: result.proposal.id,
+    status: AiProposalStatus.APPROVED,
+    actionType: result.proposal.actionType,
+    decidedBy: userId,
   });
 
   return result;
