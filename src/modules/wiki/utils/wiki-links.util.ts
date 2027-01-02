@@ -4,10 +4,25 @@ export type ExtractedWikiLinkTokens = {
   prUrls: string[];
 };
 
-const FENCED_CODE_BLOCK_REGEX = /```[\s\S]*?```/g;
 const WIKI_PAGE_LINK_REGEX = /\[\[([a-zA-Z0-9_-]+)\]\]/g;
-const CARD_KEY_LINK_REGEX = /#([A-Z][A-Z0-9]*-\d+)/g;
+const CARD_KEY_LINK_REGEX = /(?<![A-Za-z0-9_/#])#([A-Z][A-Z0-9]*-\d+)/g;
 const GITHUB_PR_URL_REGEX = /https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/\d+/g;
+
+function stripFencedCodeBlocks(markdown: string): string {
+  const lines = markdown.split(/\r?\n/);
+  let fence: { marker: '`' | '~'; length: number } | undefined;
+  return lines.map((line) => {
+    const match = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    if (!fence) {
+      if (match?.[1]) fence = { marker: match[1][0] as '`' | '~', length: match[1].length };
+      return fence ? '' : line;
+    }
+    if (match?.[1] && match[1][0] === fence.marker && match[1].length >= fence.length && /^ {0,3}[`~]+[ \t]*$/.test(line)) {
+      fence = undefined;
+    }
+    return '';
+  }).join('\n');
+}
 
 /**
  * Extracts unique wiki page slugs (`[[slug]]`), card keys (`#CARD-001`, `#NEX-12`),
@@ -18,7 +33,7 @@ export function extractWikiLinkTokens(contentMarkdown: string): ExtractedWikiLin
     return { pageSlugs: [], cardKeys: [], prUrls: [] };
   }
 
-  const sanitized = contentMarkdown.replace(FENCED_CODE_BLOCK_REGEX, '');
+  const sanitized = stripFencedCodeBlocks(contentMarkdown);
 
   const pageSlugs = new Set<string>();
   for (const match of sanitized.matchAll(WIKI_PAGE_LINK_REGEX)) {
