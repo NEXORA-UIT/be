@@ -137,6 +137,9 @@ model User {
   aiConversations              AiConversation[]
   aiProposalsRequested         AiProposal[]          @relation("AiProposalRequester")
   aiProposalsDecided           AiProposal[]          @relation("AiProposalDecider")
+  wikiPagesCreated             WikiPage[]            @relation("WikiPageCreator")
+  wikiPagesUpdated             WikiPage[]            @relation("WikiPageUpdater")
+  wikiPageVersions             WikiPageVersion[]     @relation("WikiPageVersionEditor")
 }
 
 model RefreshToken {
@@ -182,6 +185,7 @@ model Workspace {
   invitations    WorkspaceInvitation[]
   auditLogs      WorkspaceAuditLog[]
   llmConfig      WorkspaceLlmConfig?
+  wikiPages      WikiPage[]
 }
 
 model WorkspaceMembership {
@@ -265,6 +269,7 @@ model Board {
   githubConnections  GitHubConnection[]
   aiConversations    AiConversation[]
   aiProposals        AiProposal[]
+  wikiPages          WikiPage[]
 
   @@index([workspaceId])
 }
@@ -338,6 +343,7 @@ model Card {
   dueReminders    CardDueReminder[]
   sourceQuickNote QuickNote?
   gitActivities   CardGitActivity[]
+  wikiBacklinks   WikiLink[]
 
   @@unique([boardId, cardKey])
   @@index([boardId])
@@ -750,4 +756,93 @@ model AiUsageLog {
 
   @@index([createdAt])
   @@index([workspaceId, createdAt])
+}
+
+enum WikiVisibility {
+  WORKSPACE
+  BOARD
+  RESTRICTED
+}
+
+enum WikiIndexStatus {
+  IDLE
+  QUEUED
+  INDEXING
+  READY
+  FAILED
+}
+
+enum WikiLinkType {
+  WIKI_PAGE
+  CARD
+  GITHUB_PR
+}
+
+model WikiPage {
+  id                     String            @id @default(uuid()) @db.Uuid
+  workspaceId            String            @db.Uuid
+  boardId                String?           @db.Uuid
+  parentId               String?           @db.Uuid
+  slug                   String
+  title                  String
+  contentMarkdown        String            @default("") @db.Text
+  visibility             WikiVisibility    @default(WORKSPACE)
+  allowedUserIds         String[]          @default([])
+  allowedFunctionalRoles String[]          @default([])
+  isPinned               Boolean           @default(false)
+  indexStatus            WikiIndexStatus   @default(IDLE)
+  lastIndexedAt          DateTime?         @db.Timestamptz(3)
+  indexError             String?           @db.Text
+  chunkCount             Int               @default(0)
+  version                Int               @default(1)
+  createdBy              String            @db.Uuid
+  updatedBy              String            @db.Uuid
+  deletedAt              DateTime?         @db.Timestamptz(3)
+  createdAt              DateTime          @default(now()) @db.Timestamptz(3)
+  updatedAt              DateTime          @updatedAt @db.Timestamptz(3)
+  workspace              Workspace         @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  board                  Board?            @relation(fields: [boardId], references: [id], onDelete: Cascade)
+  parent                 WikiPage?         @relation("WikiPageTree", fields: [parentId], references: [id], onDelete: SetNull)
+  children               WikiPage[]        @relation("WikiPageTree")
+  creator                User              @relation("WikiPageCreator", fields: [createdBy], references: [id], onDelete: Restrict)
+  updater                User              @relation("WikiPageUpdater", fields: [updatedBy], references: [id], onDelete: Restrict)
+  versions               WikiPageVersion[]
+  outgoingLinks          WikiLink[]        @relation("WikiLinkSource")
+  incomingLinks          WikiLink[]        @relation("WikiLinkTarget")
+
+  @@index([workspaceId, deletedAt])
+  @@index([workspaceId, boardId, deletedAt])
+  @@index([parentId])
+}
+
+model WikiPageVersion {
+  id              String   @id @default(uuid()) @db.Uuid
+  pageId          String   @db.Uuid
+  version         Int
+  title           String
+  contentMarkdown String   @db.Text
+  editedBy        String   @db.Uuid
+  createdAt       DateTime @default(now()) @db.Timestamptz(3)
+  page            WikiPage @relation(fields: [pageId], references: [id], onDelete: Cascade)
+  editor          User     @relation("WikiPageVersionEditor", fields: [editedBy], references: [id], onDelete: Restrict)
+
+  @@unique([pageId, version])
+  @@index([pageId, createdAt])
+}
+
+model WikiLink {
+  id           String       @id @default(uuid()) @db.Uuid
+  sourcePageId String       @db.Uuid
+  targetPageId String?      @db.Uuid
+  targetCardId String?      @db.Uuid
+  targetPrUrl  String?      @db.VarChar(2048)
+  linkType     WikiLinkType
+  createdAt    DateTime     @default(now()) @db.Timestamptz(3)
+  sourcePage   WikiPage     @relation("WikiLinkSource", fields: [sourcePageId], references: [id], onDelete: Cascade)
+  targetPage   WikiPage?    @relation("WikiLinkTarget", fields: [targetPageId], references: [id], onDelete: Cascade)
+  targetCard   Card?        @relation(fields: [targetCardId], references: [id], onDelete: SetNull)
+
+  @@index([sourcePageId])
+  @@index([targetPageId])
+  @@index([targetCardId])
 }
