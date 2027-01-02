@@ -14,6 +14,7 @@ import { dependenciesRouter } from '../modules/planning/dependencies/dependency.
 import { cardChildResourcesRouter } from '../modules/cards/child-resources/routes.js';
 import { notificationsRouter } from '../modules/notifications/routes/index.js';
 import { quickNotesRouter } from '../modules/quick-notes/routes/index.js';
+import { wikiRouter } from '../modules/wiki/routes/index.js';
 
 export const apiRouter = Router();
 
@@ -31,5 +32,6 @@ apiRouter.use('/', planningRouter);
 apiRouter.use('/', notificationsRouter);
 apiRouter.use('/', quickNotesRouter);
 apiRouter.use('/', knowledgeBaseRouter);
+apiRouter.use('/', wikiRouter);
 apiRouter.use('/', aiRouter);
 apiRouter.use('/system-admin', systemAdminRouter);
