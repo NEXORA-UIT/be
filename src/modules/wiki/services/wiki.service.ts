@@ -1,4 +1,4 @@
-import { Prisma, WikiLinkType, WikiVisibility, WorkspaceRole } from '@prisma/client';
+import { BoardRole, Prisma, WikiLinkType, WikiVisibility, WorkspaceRole } from '@prisma/client';
 import { prisma } from '../../../infrastructure/database/prisma.js';
 import { accessErrors } from '../../../shared/authorization/access.errors.js';
 import { requireWorkspaceAccess } from '../../../shared/authorization/access.service.js';
@@ -174,11 +174,30 @@ async function assertValidParent(
     }
     visited.add(currentId);
 
-    const parent: { id: string; workspaceId: string; parentId: string | null; deletedAt: Date | null; boardId: string | null; visibility: WikiVisibility; allowedUserIds: string[]; allowedFunctionalRoles: string[]; createdBy: string } | null =
-      await tx.wikiPage.findUnique({
-        where: { id: currentId },
-        select: { id: true, workspaceId: true, parentId: true, deletedAt: true, boardId: true, visibility: true, allowedUserIds: true, allowedFunctionalRoles: true, createdBy: true },
-      });
+    const parent: {
+      id: string;
+      workspaceId: string;
+      parentId: string | null;
+      deletedAt: Date | null;
+      boardId: string | null;
+      visibility: WikiVisibility;
+      allowedUserIds: string[];
+      allowedFunctionalRoles: string[];
+      createdBy: string;
+    } | null = await tx.wikiPage.findUnique({
+      where: { id: currentId },
+      select: {
+        id: true,
+        workspaceId: true,
+        parentId: true,
+        deletedAt: true,
+        boardId: true,
+        visibility: true,
+        allowedUserIds: true,
+        allowedFunctionalRoles: true,
+        createdBy: true,
+      },
+    });
 
     if (!parent || parent.workspaceId !== workspaceId || parent.deletedAt) {
       if (currentId === parentId) {
@@ -187,7 +206,8 @@ async function assertValidParent(
       break;
     }
 
-    if (currentId === parentId && !canReadWikiPage(parent, ctx)) throw accessErrors.notFound('Parent wiki page');
+    if (currentId === parentId && !canReadWikiPage(parent, ctx))
+      throw accessErrors.notFound('Parent wiki page');
 
     currentId = parent.parentId;
   }
@@ -297,9 +317,11 @@ export async function syncWikiLinksInTx(
       const candidates = cardsByKey.get(cardKey);
       if (!candidates || candidates.length === 0) continue;
 
-      const target =
-        (boardId ? candidates.find((c) => c.boardId === boardId) : undefined) ?? candidates[0]!;
-      if (seenTargetCardIds.has(target.id)) continue;
+      const sorted = [...candidates].sort((a, b) => a.id.localeCompare(b.id));
+      const sameBoard = boardId ? sorted.find((c) => c.boardId === boardId) : undefined;
+      // Reject ambiguous cross-board matches when multiple boards share the same cardKey
+      const target = sameBoard ?? (sorted.length === 1 ? sorted[0] : undefined);
+      if (!target || seenTargetCardIds.has(target.id)) continue;
       seenTargetCardIds.add(target.id);
 
       rows.push({
@@ -401,11 +423,7 @@ export async function createWikiPage(
 
   const visibility = input.visibility ?? WikiVisibility.WORKSPACE;
   if (visibility === WikiVisibility.BOARD && !boardId) {
-    throw new AppError(
-      400,
-      ERROR_CODE.validation,
-      'BOARD visibility requires a boardId',
-    );
+    throw new AppError(400, ERROR_CODE.validation, 'BOARD visibility requires a boardId');
   }
 
   const slug = input.slug ?? slugifyWikiTitle(input.title);
@@ -531,26 +549,23 @@ export async function getWikiPageById(userId: string, workspaceId: string, pageI
     if (link.linkType === WikiLinkType.WIKI_PAGE) {
       return Boolean(
         link.targetPage &&
-          link.targetPage.deletedAt === null &&
-          canReadWikiPage(link.targetPage, ctx),
+        link.targetPage.deletedAt === null &&
+        canReadWikiPage(link.targetPage, ctx),
       );
     }
     if (link.linkType === WikiLinkType.CARD) {
       return Boolean(
         link.targetCard &&
-          link.targetCard.deletedAt === null &&
-          (ctx.wsRole === WorkspaceRole.OWNER ||
-            ctx.boardMembershipsByBoardId.has(link.targetCard.boardId)),
+        link.targetCard.deletedAt === null &&
+        (ctx.wsRole === WorkspaceRole.OWNER ||
+          ctx.boardMembershipsByBoardId.has(link.targetCard.boardId)),
       );
     }
     return true;
   });
 
   const backlinks = page.incomingLinks
-    .filter(
-      (link) =>
-        link.sourcePage.deletedAt === null && canReadWikiPage(link.sourcePage, ctx),
-    )
+    .filter((link) => link.sourcePage.deletedAt === null && canReadWikiPage(link.sourcePage, ctx))
     .map((link) => ({
       id: link.id,
       sourcePageId: link.sourcePage.id,
@@ -618,20 +633,24 @@ export async function updateWikiPage(
       }
 
       const nextBoardId = input.boardId !== undefined ? input.boardId : existing.boardId;
+      const nextVisibility = input.visibility ?? existing.visibility;
       if (nextBoardId && nextBoardId !== existing.boardId) {
         await assertBoardScopeAccess(nextBoardId, workspaceId, ctx);
+        if (
+          (existing.visibility === WikiVisibility.BOARD ||
+            nextVisibility === WikiVisibility.BOARD) &&
+          ctx.wsRole !== WorkspaceRole.OWNER &&
+          ctx.boardMembershipsByBoardId.get(nextBoardId)?.role !== BoardRole.PM
+        ) {
+          throw accessErrors.forbidden();
+        }
       }
 
-      const nextVisibility = input.visibility ?? existing.visibility;
       if (existing.boardId !== null && nextBoardId === null && ctx.wsRole !== WorkspaceRole.OWNER) {
         throw accessErrors.forbidden();
       }
       if (nextVisibility === WikiVisibility.BOARD && !nextBoardId) {
-        throw new AppError(
-          400,
-          ERROR_CODE.validation,
-          'BOARD visibility requires a boardId',
-        );
+        throw new AppError(400, ERROR_CODE.validation, 'BOARD visibility requires a boardId');
       }
 
       if (input.parentId !== undefined && input.parentId !== null) {
@@ -725,14 +744,21 @@ export async function softDeleteWikiPage(userId: string, workspaceId: string, pa
   const ctx = await loadUserWikiContext(userId, workspaceId, access.role);
 
   return prisma.$transaction(async (tx) => {
-    const existing = await tx.wikiPage.findFirst({ where: { id: pageId, workspaceId, deletedAt: null } });
+    const existing = await tx.wikiPage.findFirst({
+      where: { id: pageId, workspaceId, deletedAt: null },
+    });
     if (!existing) throw accessErrors.notFound('Wiki page');
     if (!canWriteWikiPage(existing, ctx)) throw accessErrors.forbidden();
     const result = await tx.wikiPage.updateMany({
       where: { id: pageId, workspaceId, deletedAt: null, version: existing.version },
       data: { deletedAt: new Date(), updatedBy: userId, version: { increment: 1 } },
     });
-    if (!result.count) throw new AppError(409, ERROR_CODE.conflict, 'Wiki page was updated by another session. Please refresh and try again.');
+    if (!result.count)
+      throw new AppError(
+        409,
+        ERROR_CODE.conflict,
+        'Wiki page was updated by another session. Please refresh and try again.',
+      );
     return tx.wikiPage.findUniqueOrThrow({ where: { id: pageId }, select: wikiPageSummarySelect });
   });
 }
@@ -752,14 +778,24 @@ export async function restoreWikiPage(userId: string, workspaceId: string, pageI
       await assertSlugAvailable(tx, workspaceId, existing.boardId, existing.slug, pageId);
 
       const restoreResult = await tx.wikiPage.updateMany({
-        where: { id: pageId, workspaceId, deletedAt: existing.deletedAt, version: existing.version },
+        where: {
+          id: pageId,
+          workspaceId,
+          deletedAt: existing.deletedAt,
+          version: existing.version,
+        },
         data: {
           deletedAt: null,
           updatedBy: userId,
           version: { increment: 1 },
         },
       });
-      if (!restoreResult.count) throw new AppError(409, ERROR_CODE.conflict, 'Wiki page was updated by another session. Please refresh and try again.');
+      if (!restoreResult.count)
+        throw new AppError(
+          409,
+          ERROR_CODE.conflict,
+          'Wiki page was updated by another session. Please refresh and try again.',
+        );
       const restored = await tx.wikiPage.findUniqueOrThrow({ where: { id: pageId } });
 
       await syncWikiLinksInTx(tx, {
@@ -1034,79 +1070,85 @@ export async function getWikiGraph(userId: string, workspaceId: string) {
   };
 }
 
-export async function seedWikiStructure(userId: string, workspaceId: string) {
+const MAX_SEED_RETRIES = 2;
+
+export async function seedWikiStructure(userId: string, workspaceId: string, attempt = 0) {
   await requireWritableWorkspace(userId, workspaceId);
 
-  try { return await prisma.$transaction(async (tx) => {
-    const slugs = STARTER_WIKI_PAGES.map((page) => page.slug);
-    const existingPages = await tx.wikiPage.findMany({
-      where: {
-        workspaceId,
-        boardId: null,
-        deletedAt: null,
-        slug: { in: slugs },
-      },
-      select: wikiPageSummarySelect,
-    });
-
-    const existingSlugs = new Set(existingPages.map((page) => page.slug));
-    const createdPages = [];
-
-    for (const starter of STARTER_WIKI_PAGES) {
-      if (existingSlugs.has(starter.slug)) continue;
-
-      const created = await tx.wikiPage.create({
-        data: {
+  try {
+    return await prisma.$transaction(async (tx) => {
+      const slugs = STARTER_WIKI_PAGES.map((page) => page.slug);
+      const existingPages = await tx.wikiPage.findMany({
+        where: {
           workspaceId,
           boardId: null,
-          slug: starter.slug,
-          title: starter.title,
-          contentMarkdown: starter.contentMarkdown,
-          visibility: WikiVisibility.WORKSPACE,
-          isPinned: starter.isPinned,
-          version: 1,
-          createdBy: userId,
-          updatedBy: userId,
+          deletedAt: null,
+          slug: { in: slugs },
         },
         select: wikiPageSummarySelect,
       });
 
-      await tx.wikiPageVersion.create({
-        data: {
-          pageId: created.id,
-          version: 1,
-          title: starter.title,
-          contentMarkdown: starter.contentMarkdown,
-          editedBy: userId,
-        },
-      });
+      const existingSlugs = new Set(existingPages.map((page) => page.slug));
+      const createdPages = [];
 
-      createdPages.push(created);
-    }
+      for (const starter of STARTER_WIKI_PAGES) {
+        if (existingSlugs.has(starter.slug)) continue;
 
-    const allStarterPages = [...existingPages, ...createdPages];
-    for (const page of allStarterPages) {
-      const full = await tx.wikiPage.findUnique({
-        where: { id: page.id },
-        select: { contentMarkdown: true },
-      });
-      if (full) {
-        await syncWikiLinksInTx(tx, {
-          sourcePageId: page.id,
-          workspaceId,
-          boardId: null,
-          contentMarkdown: full.contentMarkdown,
+        const created = await tx.wikiPage.create({
+          data: {
+            workspaceId,
+            boardId: null,
+            slug: starter.slug,
+            title: starter.title,
+            contentMarkdown: starter.contentMarkdown,
+            visibility: WikiVisibility.WORKSPACE,
+            isPinned: starter.isPinned,
+            version: 1,
+            createdBy: userId,
+            updatedBy: userId,
+          },
+          select: wikiPageSummarySelect,
         });
-      }
-    }
 
-    return {
-      created: createdPages.length,
-      existing: existingPages.length,
-      pages: allStarterPages,
-    };
-  }); } catch (error) {
-    if (isSlugUniqueConstraintError(error)) return seedWikiStructure(userId, workspaceId);
+        await tx.wikiPageVersion.create({
+          data: {
+            pageId: created.id,
+            version: 1,
+            title: starter.title,
+            contentMarkdown: starter.contentMarkdown,
+            editedBy: userId,
+          },
+        });
+
+        createdPages.push(created);
+      }
+
+      const allStarterPages = [...existingPages, ...createdPages];
+      for (const page of allStarterPages) {
+        const full = await tx.wikiPage.findUnique({
+          where: { id: page.id },
+          select: { contentMarkdown: true },
+        });
+        if (full) {
+          await syncWikiLinksInTx(tx, {
+            sourcePageId: page.id,
+            workspaceId,
+            boardId: null,
+            contentMarkdown: full.contentMarkdown,
+          });
+        }
+      }
+
+      return {
+        created: createdPages.length,
+        existing: existingPages.length,
+        pages: allStarterPages,
+      };
+    });
+  } catch (error) {
+    if (isSlugUniqueConstraintError(error) && attempt < MAX_SEED_RETRIES) {
+      return seedWikiStructure(userId, workspaceId, attempt + 1);
+    }
     throw error;
   }
 }

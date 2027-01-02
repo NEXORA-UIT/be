@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { after, before, describe, it } from 'node:test';
-import { BoardRole, ListStatusGroup, WikiLinkType, WikiVisibility, WorkspaceRole } from '@prisma/client';
+import {
+  BoardRole,
+  ListStatusGroup,
+  Prisma,
+  WikiLinkType,
+  WikiVisibility,
+  WorkspaceRole,
+} from '@prisma/client';
 import { prisma } from '../src/infrastructure/database/prisma.js';
 import {
   createWikiPage,
@@ -66,7 +73,12 @@ describe('wiki.service integration (real PostgreSQL)', () => {
 
     await prisma.boardMembership.createMany({
       data: [
-        { boardId: boardAId, userId: memberAId, role: BoardRole.MEMBER, functionalRole: 'QA_TESTER' },
+        {
+          boardId: boardAId,
+          userId: memberAId,
+          role: BoardRole.MEMBER,
+          functionalRole: 'QA_TESTER',
+        },
         { boardId: boardBId, userId: memberBId, role: BoardRole.MEMBER, functionalRole: 'BE_DEV' },
       ],
     });
@@ -193,10 +205,7 @@ describe('wiki.service integration (real PostgreSQL)', () => {
       memberBTree.boardSpaces.some((s) => s.boardId === boardAId),
       false,
     );
-    assert.equal(
-      memberBTree.boardSpaces.find((s) => s.boardId === boardBId)?.pages.length,
-      0,
-    );
+    assert.equal(memberBTree.boardSpaces.find((s) => s.boardId === boardBId)?.pages.length, 0);
 
     const memberBGraph = await getWikiGraph(memberBId, workspaceId);
     assert.equal(
@@ -247,5 +256,132 @@ describe('wiki.service integration (real PostgreSQL)', () => {
     await softDeleteWikiPage(ownerId, workspaceId, replacement.id);
     const restored = await restoreWikiPage(ownerId, workspaceId, created.id);
     assert.equal(restored.deletedAt, null);
+  });
+
+  it('requires PM or OWNER on target board when moving a BOARD wiki page from Board A to Board B', async () => {
+    const page = await createWikiPage(ownerId, workspaceId, {
+      title: `Move Guard ${suffix}`,
+      boardId: boardAId,
+      visibility: WikiVisibility.BOARD,
+    });
+
+    // memberA is PM on Board A and only MEMBER on Board B -> must be rejected with 403
+    await prisma.boardMembership.updateMany({
+      where: { boardId: boardAId, userId: memberAId },
+      data: { role: BoardRole.PM },
+    });
+    await prisma.boardMembership.upsert({
+      where: { boardId_userId: { boardId: boardBId, userId: memberAId } },
+      create: { boardId: boardBId, userId: memberAId, role: BoardRole.MEMBER },
+      update: { role: BoardRole.MEMBER },
+    });
+
+    try {
+      await assert.rejects(
+        () =>
+          updateWikiPage(memberAId, workspaceId, page.id, {
+            version: page.version,
+            boardId: boardBId,
+          }),
+        (err: any) => err?.status === 403,
+      );
+
+      // Promoting memberA to PM on Board B allows the move
+      await prisma.boardMembership.update({
+        where: { boardId_userId: { boardId: boardBId, userId: memberAId } },
+        data: { role: BoardRole.PM },
+      });
+      const moved = await updateWikiPage(memberAId, workspaceId, page.id, {
+        version: page.version,
+        boardId: boardBId,
+      });
+      assert.equal(moved.boardId, boardBId);
+    } finally {
+      await prisma.boardMembership.updateMany({
+        where: { boardId: boardAId, userId: memberAId },
+        data: { role: BoardRole.MEMBER },
+      });
+      await prisma.boardMembership.deleteMany({
+        where: { boardId: boardBId, userId: memberAId },
+      });
+    }
+  });
+
+  it('rejects ambiguous cross-board cardKey links when multiple boards share the same key', async () => {
+    const listB = await prisma.list.create({
+      data: { boardId: boardBId, name: 'To Do B', statusGroup: ListStatusGroup.TODO, position: 1 },
+    });
+    const sharedKey = 'NX-77';
+    await Promise.all([
+      prisma.card.create({
+        data: {
+          boardId: boardAId,
+          listId: listAId,
+          cardKey: sharedKey,
+          title: 'Shared A',
+          position: 2,
+        },
+      }),
+      prisma.card.create({
+        data: {
+          boardId: boardBId,
+          listId: listB.id,
+          cardKey: sharedKey,
+          title: 'Shared B',
+          position: 1,
+        },
+      }),
+    ]);
+
+    const wsPage = await createWikiPage(ownerId, workspaceId, {
+      title: `Ambiguous Card Link ${suffix}`,
+      boardId: null,
+      visibility: WikiVisibility.WORKSPACE,
+      contentMarkdown: `See #${sharedKey} for details.`,
+    });
+    const wsDetail = await getWikiPageById(ownerId, workspaceId, wsPage.id);
+    assert.equal(
+      wsDetail.outgoingLinks.filter((l) => l.linkType === WikiLinkType.CARD).length,
+      0,
+      'Workspace page should not link arbitrarily when multiple boards share the same cardKey',
+    );
+
+    const boardPage = await createWikiPage(ownerId, workspaceId, {
+      title: `Scoped Card Link ${suffix}`,
+      boardId: boardAId,
+      visibility: WikiVisibility.BOARD,
+      contentMarkdown: `See #${sharedKey} for details.`,
+    });
+    const boardDetail = await getWikiPageById(ownerId, workspaceId, boardPage.id);
+    assert.equal(
+      boardDetail.outgoingLinks.filter((l) => l.linkType === WikiLinkType.CARD).length,
+      1,
+      'Board-scoped page should link to its own board card matching the key',
+    );
+  });
+
+  it('bounds seedWikiStructure retries on repeated P2002 slug conflicts', async () => {
+    const origTx = prisma.$transaction.bind(prisma);
+    let calls = 0;
+    (prisma as unknown as { $transaction: typeof prisma.$transaction }).$transaction =
+      (async () => {
+        calls += 1;
+        throw new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
+          code: 'P2002',
+          clientVersion: 'test',
+          meta: { target: ['workspaceId', 'boardId', 'slug'] },
+        });
+      }) as unknown as typeof prisma.$transaction;
+
+    try {
+      await assert.rejects(
+        () => seedWikiStructure(ownerId, workspaceId),
+        (err: unknown) =>
+          err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002',
+      );
+      assert.equal(calls, 3, 'Expected initial attempt + max 2 retries (3 total calls)');
+    } finally {
+      (prisma as unknown as { $transaction: typeof prisma.$transaction }).$transaction = origTx;
+    }
   });
 });
