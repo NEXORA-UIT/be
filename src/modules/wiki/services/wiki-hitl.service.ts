@@ -8,16 +8,15 @@ import {
 } from '@prisma/client';
 import { prisma } from '../../../infrastructure/database/prisma.js';
 import { enqueueAiBackgroundJob } from '../../../infrastructure/queue/queue.client.js';
-import { emitAiJobUpdated, emitAiProposalUpdated } from '../../../infrastructure/realtime/events.js';
+import {
+  emitAiJobUpdated,
+  emitAiProposalUpdated,
+} from '../../../infrastructure/realtime/events.js';
 import { accessErrors } from '../../../shared/authorization/access.errors.js';
 import { requireWorkspaceAccess } from '../../../shared/authorization/access.service.js';
 import { AppError } from '../../../shared/errors/app.error.js';
 import { ERROR_CODE } from '../../../shared/errors/error-code.js';
-import {
-  canReadWikiPage,
-  canWriteWikiPage,
-  loadUserWikiContext,
-} from './wiki-rbac.service.js';
+import { canReadWikiPage, canWriteWikiPage, loadUserWikiContext } from './wiki-rbac.service.js';
 import { syncWikiLinksInTx } from './wiki.service.js';
 import { safeEnqueueWikiReindex } from './wiki-async.service.js';
 
@@ -61,11 +60,7 @@ function notifyAsyncJob(job: {
   });
 }
 
-export async function requestAutoWikiUpdate(
-  userId: string,
-  workspaceId: string,
-  pageId: string,
-) {
+export async function requestAutoWikiUpdate(userId: string, workspaceId: string, pageId: string) {
   const access = await requireWorkspaceAccess(userId, workspaceId);
   if (access.archivedAt) throw accessErrors.archived();
   if (access.isFrozen) throw accessErrors.frozen();
@@ -171,28 +166,47 @@ export async function processAutoWikiDiffJob(data: {
     }
 
     const aiServiceUrl = process.env.AI_SERVICE_URL?.trim();
-    if (!aiServiceUrl) throw new Error('AI_SERVICE_URL is not configured; Auto-Wiki diff cannot run');
+    if (!aiServiceUrl)
+      throw new Error('AI_SERVICE_URL is not configured; Auto-Wiki diff cannot run');
     const serviceKey = process.env.AI_SERVICE_API_KEY?.trim();
-    const internalKey = process.env.INTERNAL_SERVICE_KEY?.trim() || process.env.AI_INTERNAL_SECRET?.trim();
+    const internalKey =
+      process.env.INTERNAL_SERVICE_KEY?.trim() || process.env.AI_INTERNAL_SECRET?.trim();
     const aiResponse = await fetch(`${aiServiceUrl.replace(/\/+$/, '')}/v1/wiki/propose-update`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        ...(serviceKey ? { Authorization: `Bearer ${serviceKey}` } : internalKey ? { 'X-Internal-Service-Key': internalKey } : {}),
+        ...(serviceKey
+          ? { Authorization: `Bearer ${serviceKey}` }
+          : internalKey
+            ? { 'X-Internal-Service-Key': internalKey }
+            : {}),
       },
       body: JSON.stringify({
         page_title: page.title,
-        current_markdown: page.contentMarkdown,
-        completed_cards: doneCards.map((card) => ({ key: card.cardKey, title: card.title })),
-        merged_prs: mergedPrs.filter((pr) => {
-          try { return new URL(pr.url).protocol === 'https:'; } catch { return false; }
-        }).map((pr) => ({ title: pr.label, url: pr.url })),
+        current_markdown: page.contentMarkdown.slice(0, 200_000),
+        completed_cards: doneCards
+          .slice(0, 50)
+          .map((card) => ({ key: card.cardKey, title: card.title })),
+        merged_prs: mergedPrs
+          .filter((pr) => {
+            try {
+              return new URL(pr.url).protocol === 'https:';
+            } catch {
+              return false;
+            }
+          })
+          .slice(0, 50)
+          .map((pr) => ({ title: pr.label, url: pr.url })),
       }),
       signal: AbortSignal.timeout(30_000),
     });
-    if (!aiResponse.ok) throw new Error(`AI Wiki proposal service returned HTTP ${aiResponse.status}`);
-    const aiPayload = await aiResponse.json() as { summary?: string; proposed_markdown?: string };
-    if (typeof aiPayload.proposed_markdown !== 'string' || aiPayload.proposed_markdown.length > 250_000) {
+    if (!aiResponse.ok)
+      throw new Error(`AI Wiki proposal service returned HTTP ${aiResponse.status}`);
+    const aiPayload = (await aiResponse.json()) as { summary?: string; proposed_markdown?: string };
+    if (
+      typeof aiPayload.proposed_markdown !== 'string' ||
+      aiPayload.proposed_markdown.length > 250_000
+    ) {
       throw new Error('AI Wiki proposal service returned an invalid proposed_markdown');
     }
     const proposedContentMarkdown = aiPayload.proposed_markdown;
@@ -210,9 +224,11 @@ export async function processAutoWikiDiffJob(data: {
       linkedPrUrls: Array.from(prUrlSet),
     };
 
-    const { proposal, completed } = await prisma.$transaction(async (tx) => {
-      const currentJob = await tx.asyncJobRun.findFirst({ where: { id: data.jobRunId, status: AsyncJobStatus.RUNNING } });
-      if (!currentJob) throw new Error('Auto-Wiki diff job was cancelled');
+    const txResult = await prisma.$transaction(async (tx) => {
+      const currentJob = await tx.asyncJobRun.findFirst({
+        where: { id: data.jobRunId, status: AsyncJobStatus.RUNNING },
+      });
+      if (!currentJob) return { cancelled: true as const };
       const created = await tx.aiProposal.create({
         data: {
           workspaceId: page.workspaceId,
@@ -236,28 +252,36 @@ export async function processAutoWikiDiffJob(data: {
           error: null,
         },
       });
-      if (!completedCount.count) throw new Error('Auto-Wiki diff job was cancelled');
-      return { proposal: created, completed: await tx.asyncJobRun.findUniqueOrThrow({ where: { id: data.jobRunId } }) };
+      if (!completedCount.count) {
+        // Delete the proposal created inside this transaction if the job was concurrently cancelled
+        await tx.aiProposal.delete({ where: { id: created.id } });
+        return { cancelled: true as const };
+      }
+      return {
+        cancelled: false as const,
+        proposal: created,
+        completed: await tx.asyncJobRun.findUniqueOrThrow({ where: { id: data.jobRunId } }),
+      };
     });
-    notifyAsyncJob(completed);
+    if (txResult.cancelled) {
+      return { skipped: true, reason: 'JOB_CANCELLED' };
+    }
+    notifyAsyncJob(txResult.completed);
 
-    return { proposalId: proposal.id, pageId: page.id, baseVersion: page.version };
+    return { proposalId: txResult.proposal.id, pageId: page.id, baseVersion: page.version };
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Auto-Wiki diff generation failed';
     const failedCount = await prisma.asyncJobRun.updateMany({
       where: { id: data.jobRunId, status: AsyncJobStatus.RUNNING },
       data: { status: AsyncJobStatus.FAILED, error: message, completedAt: new Date() },
     });
-    if (failedCount.count) notifyAsyncJob(await prisma.asyncJobRun.findUniqueOrThrow({ where: { id: data.jobRunId } }));
+    if (failedCount.count)
+      notifyAsyncJob(await prisma.asyncJobRun.findUniqueOrThrow({ where: { id: data.jobRunId } }));
     throw error;
   }
 }
 
-export async function listWikiPageProposals(
-  userId: string,
-  workspaceId: string,
-  pageId: string,
-) {
+export async function listWikiPageProposals(userId: string, workspaceId: string, pageId: string) {
   const access = await requireWorkspaceAccess(userId, workspaceId);
   const ctx = await loadUserWikiContext(userId, workspaceId, access.role);
 
@@ -330,7 +354,8 @@ export async function decideWikiProposal(
         decidedAt: new Date(),
       },
     });
-    if (!rejectedCount.count) throw new AppError(409, ERROR_CODE.conflict, 'Proposal is no longer pending');
+    if (!rejectedCount.count)
+      throw new AppError(409, ERROR_CODE.conflict, 'Proposal is no longer pending');
     const rejected = await prisma.aiProposal.findUniqueOrThrow({ where: { id: proposal.id } });
     emitAiProposalUpdated(proposal.requestedBy, {
       boardId: proposal.boardId,
@@ -412,7 +437,8 @@ export async function decideWikiProposal(
         },
       },
     });
-    if (!approvedCount.count) throw new AppError(409, ERROR_CODE.conflict, 'Proposal is no longer pending');
+    if (!approvedCount.count)
+      throw new AppError(409, ERROR_CODE.conflict, 'Proposal is no longer pending');
     const approvedProposal = await tx.aiProposal.findUniqueOrThrow({ where: { id: proposal.id } });
 
     return { proposal: approvedProposal, page: updatedPage };

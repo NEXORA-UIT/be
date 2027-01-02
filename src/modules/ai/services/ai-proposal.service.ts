@@ -18,6 +18,7 @@ import {
   requireWorkspaceAccess,
 } from '../../../shared/authorization/access.service.js';
 import {
+  canReadWikiPage,
   canWriteWikiPage,
   loadUserWikiContext,
 } from '../../wiki/services/wiki-rbac.service.js';
@@ -495,16 +496,32 @@ export type ListBoardProposalsOptions = {
   cursor?: string;
 };
 
+function extractWikiPageIdFromProposal(proposal: {
+  actionType: AiActionType;
+  payloadJson: Prisma.JsonValue;
+}): string | null {
+  if (proposal.actionType !== AiActionType.UPDATE_WIKI_PAGE) return null;
+  if (
+    !proposal.payloadJson ||
+    typeof proposal.payloadJson !== 'object' ||
+    Array.isArray(proposal.payloadJson)
+  ) {
+    return null;
+  }
+  const rawPageId = (proposal.payloadJson as Record<string, unknown>).pageId;
+  return typeof rawPageId === 'string' && uuid.safeParse(rawPageId).success ? rawPageId : null;
+}
+
 export async function listBoardProposals(
   userId: string,
   boardId: string,
   statusOrOptions?: AiProposalStatus | ListBoardProposalsOptions,
 ) {
-  await requireBoardAccess(userId, boardId);
+  const boardAccess = await requireBoardAccess(userId, boardId);
   const options: ListBoardProposalsOptions =
     typeof statusOrOptions === 'string' ? { status: statusOrOptions } : (statusOrOptions ?? {});
   const take = Math.max(1, Math.min(options.limit ?? 50, 100));
-  return prisma.aiProposal.findMany({
+  const proposals = await prisma.aiProposal.findMany({
     where: {
       boardId,
       ...(options.status ? { status: options.status } : {}),
@@ -518,14 +535,68 @@ export async function listBoardProposals(
         ? { skip: Math.max(0, options.offset) }
         : {}),
   });
+
+  const wikiPageIds = Array.from(
+    new Set(
+      proposals
+        .map((p) => extractWikiPageIdFromProposal(p))
+        .filter((id): id is string => id !== null),
+    ),
+  );
+  if (wikiPageIds.length === 0) return proposals;
+
+  const wsAccess = await requireWorkspaceAccess(userId, boardAccess.workspaceId);
+  const wikiCtx = await loadUserWikiContext(userId, boardAccess.workspaceId, wsAccess.role);
+  const pages = await prisma.wikiPage.findMany({
+    where: { id: { in: wikiPageIds }, workspaceId: boardAccess.workspaceId },
+    select: {
+      id: true,
+      workspaceId: true,
+      boardId: true,
+      visibility: true,
+      allowedUserIds: true,
+      allowedFunctionalRoles: true,
+      createdBy: true,
+    },
+  });
+  const pageById = new Map(pages.map((p) => [p.id, p]));
+
+  return proposals.filter((proposal) => {
+    const pageId = extractWikiPageIdFromProposal(proposal);
+    if (!pageId) return true;
+    const page = pageById.get(pageId);
+    if (!page) return false;
+    return canReadWikiPage(page, wikiCtx);
+  });
 }
 
 export async function getBoardProposal(userId: string, boardId: string, proposalId: string) {
-  await requireBoardAccess(userId, boardId);
+  const boardAccess = await requireBoardAccess(userId, boardId);
   const proposal = await prisma.aiProposal.findFirst({
     where: { id: proposalId, boardId },
   });
   if (!proposal) throw accessErrors.notFound('AI Proposal');
+
+  const pageId = extractWikiPageIdFromProposal(proposal);
+  if (pageId) {
+    const wsAccess = await requireWorkspaceAccess(userId, boardAccess.workspaceId);
+    const wikiCtx = await loadUserWikiContext(userId, boardAccess.workspaceId, wsAccess.role);
+    const page = await prisma.wikiPage.findFirst({
+      where: { id: pageId, workspaceId: boardAccess.workspaceId },
+      select: {
+        id: true,
+        workspaceId: true,
+        boardId: true,
+        visibility: true,
+        allowedUserIds: true,
+        allowedFunctionalRoles: true,
+        createdBy: true,
+      },
+    });
+    if (!page || !canReadWikiPage(page, wikiCtx)) {
+      throw accessErrors.forbidden();
+    }
+  }
   return proposal;
 }
 

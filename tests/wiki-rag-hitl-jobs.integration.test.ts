@@ -13,6 +13,10 @@ import {
 import { prisma } from '../src/infrastructure/database/prisma.js';
 import { closeQueues } from '../src/infrastructure/queue/queue.client.js';
 import {
+  getBoardProposal,
+  listBoardProposals,
+} from '../src/modules/ai/services/ai-proposal.service.js';
+import {
   decideWikiProposal,
   listWikiPageProposals,
   processAutoWikiDiffJob,
@@ -85,7 +89,12 @@ describe('wiki RAG scope, HITL Auto-Wiki diff, and /api/v1/jobs (real PostgreSQL
     await prisma.boardMembership.createMany({
       data: [
         { boardId: boardAId, userId: memberAId, role: BoardRole.PM, functionalRole: 'BE_DEV' },
-        { boardId: boardBId, userId: memberBId, role: BoardRole.MEMBER, functionalRole: 'QA_TESTER' },
+        {
+          boardId: boardBId,
+          userId: memberBId,
+          role: BoardRole.MEMBER,
+          functionalRole: 'QA_TESTER',
+        },
       ],
     });
 
@@ -228,80 +237,116 @@ describe('wiki RAG scope, HITL Auto-Wiki diff, and /api/v1/jobs (real PostgreSQL
     process.env.AI_SERVICE_URL = 'http://ai.test';
     globalThis.fetch = (async (_input, init) => {
       const body = JSON.parse(String(init?.body ?? '{}')) as { current_markdown?: string };
-      return new Response(JSON.stringify({
-        summary: 'Generated test proposal',
-        proposed_markdown: `${body.current_markdown ?? ''}\n\nCARD-777`,
-      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      return new Response(
+        JSON.stringify({
+          summary: 'Generated test proposal',
+          proposed_markdown: `${body.current_markdown ?? ''}\n\nCARD-777`,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
     }) as typeof fetch;
     try {
-    const req = await requestAutoWikiUpdate(ownerId, workspaceId, boardAPageId);
-    assert.equal(req.status, AsyncJobStatus.QUEUED);
+      const req = await requestAutoWikiUpdate(ownerId, workspaceId, boardAPageId);
+      assert.equal(req.status, AsyncJobStatus.QUEUED);
 
-    const diffJob = await processAutoWikiDiffJob({
-      jobRunId: req.jobId,
-      workspaceId,
-      pageId: boardAPageId,
-      requestedBy: ownerId,
-    });
+      // Run against a dedicated AsyncJobRun row (not enqueued to Redis) so a background dev worker cannot race the test
+      const localJob = await prisma.asyncJobRun.create({
+        data: {
+          workspaceId,
+          boardId: boardAId,
+          type: 'AUTO_WIKI_DIFF',
+          status: AsyncJobStatus.QUEUED,
+          targetId: boardAPageId,
+          createdBy: ownerId,
+        },
+      });
+      const diffJob = await processAutoWikiDiffJob({
+        jobRunId: localJob.id,
+        workspaceId,
+        pageId: boardAPageId,
+        requestedBy: ownerId,
+      });
 
-    // WikiPage MUST NOT be modified automatically before approval
-    const beforeApproval = await prisma.wikiPage.findUniqueOrThrow({ where: { id: boardAPageId } });
-    assert.equal(beforeApproval.version, 1);
+      // WikiPage MUST NOT be modified automatically before approval
+      const beforeApproval = await prisma.wikiPage.findUniqueOrThrow({
+        where: { id: boardAPageId },
+      });
+      assert.equal(beforeApproval.version, 1);
 
-    const proposals = await listWikiPageProposals(memberAId, workspaceId, boardAPageId);
-    const createdProposal = proposals.find((p) => p.id === diffJob.proposalId);
-    assert.ok(createdProposal);
-    assert.equal(createdProposal.actionType, AiActionType.UPDATE_WIKI_PAGE);
-    assert.equal(createdProposal.status, AiProposalStatus.PENDING);
+      const proposals = await listWikiPageProposals(memberAId, workspaceId, boardAPageId);
+      const createdProposal = proposals.find((p) => p.id === diffJob.proposalId);
+      assert.ok(createdProposal);
+      assert.equal(createdProposal.actionType, AiActionType.UPDATE_WIKI_PAGE);
+      assert.equal(createdProposal.status, AiProposalStatus.PENDING);
 
-    // Approve updates page to v2, writes WikiPageVersion, clears staleness
-    await prisma.wikiPage.update({
-      where: { id: boardAPageId },
-      data: { isPotentiallyStale: true, staleReason: 'Linked card DONE' },
-    });
+      // Approve updates page to v2, writes WikiPageVersion, clears staleness
+      await prisma.wikiPage.update({
+        where: { id: boardAPageId },
+        data: { isPotentiallyStale: true, staleReason: 'Linked card DONE' },
+      });
 
-    const approved = await decideWikiProposal(memberAId, workspaceId, createdProposal.id, {
-      decision: 'APPROVE',
-    });
-    assert.equal(approved.proposal.status, AiProposalStatus.APPROVED);
-    assert.equal(approved.page?.version, 2);
-    assert.equal(approved.page?.isPotentiallyStale, false);
-    assert.match(approved.page?.contentMarkdown ?? '', /CARD-777/);
+      const approved = await decideWikiProposal(memberAId, workspaceId, createdProposal.id, {
+        decision: 'APPROVE',
+      });
+      assert.equal(approved.proposal.status, AiProposalStatus.APPROVED);
+      assert.equal(approved.page?.version, 2);
+      assert.equal(approved.page?.isPotentiallyStale, false);
+      assert.match(approved.page?.contentMarkdown ?? '', /CARD-777/);
 
-    // Workspace-level page (boardId: null) proposal + REJECT leaves page unchanged
-    const wsReq = await requestAutoWikiUpdate(ownerId, workspaceId, wsPageId);
-    const wsDiff = await processAutoWikiDiffJob({
-      jobRunId: wsReq.jobId,
-      workspaceId,
-      pageId: wsPageId,
-      requestedBy: ownerId,
-    });
-    const rejected = await decideWikiProposal(ownerId, workspaceId, wsDiff.proposalId, {
-      decision: 'REJECT',
-    });
-    assert.equal(rejected.proposal.status, AiProposalStatus.REJECTED);
-    const wsAfterReject = await prisma.wikiPage.findUniqueOrThrow({ where: { id: wsPageId } });
-    assert.equal(wsAfterReject.version, 1);
+      // Workspace-level page (boardId: null) proposal + REJECT leaves page unchanged
+      const wsLocalJob = await prisma.asyncJobRun.create({
+        data: {
+          workspaceId,
+          boardId: null,
+          type: 'AUTO_WIKI_DIFF',
+          status: AsyncJobStatus.QUEUED,
+          targetId: wsPageId,
+          createdBy: ownerId,
+        },
+      });
+      const wsDiff = await processAutoWikiDiffJob({
+        jobRunId: wsLocalJob.id,
+        workspaceId,
+        pageId: wsPageId,
+        requestedBy: ownerId,
+      });
+      assert.ok(wsDiff.proposalId);
+      const rejected = await decideWikiProposal(ownerId, workspaceId, wsDiff.proposalId, {
+        decision: 'REJECT',
+      });
+      assert.equal(rejected.proposal.status, AiProposalStatus.REJECTED);
+      const wsAfterReject = await prisma.wikiPage.findUniqueOrThrow({ where: { id: wsPageId } });
+      assert.equal(wsAfterReject.version, 1);
 
-    // Stale baseVersion approval returns 409
-    const staleReq = await requestAutoWikiUpdate(ownerId, workspaceId, wsPageId);
-    const staleDiff = await processAutoWikiDiffJob({
-      jobRunId: staleReq.jobId,
-      workspaceId,
-      pageId: wsPageId,
-      requestedBy: ownerId,
-    });
-    await updateWikiPage(ownerId, workspaceId, wsPageId, {
-      version: 1,
-      contentMarkdown: 'Concurrent edit wins.',
-    });
-    await assert.rejects(
-      () =>
-        decideWikiProposal(ownerId, workspaceId, staleDiff.proposalId, {
-          decision: 'APPROVE',
-        }),
-      (err: any) => err?.status === 409,
-    );
+      // Stale baseVersion approval returns 409
+      const staleLocalJob = await prisma.asyncJobRun.create({
+        data: {
+          workspaceId,
+          boardId: null,
+          type: 'AUTO_WIKI_DIFF',
+          status: AsyncJobStatus.QUEUED,
+          targetId: wsPageId,
+          createdBy: ownerId,
+        },
+      });
+      const staleDiff = await processAutoWikiDiffJob({
+        jobRunId: staleLocalJob.id,
+        workspaceId,
+        pageId: wsPageId,
+        requestedBy: ownerId,
+      });
+      assert.ok(staleDiff.proposalId);
+      await updateWikiPage(ownerId, workspaceId, wsPageId, {
+        version: 1,
+        contentMarkdown: 'Concurrent edit wins.',
+      });
+      await assert.rejects(
+        () =>
+          decideWikiProposal(ownerId, workspaceId, staleDiff.proposalId!, {
+            decision: 'APPROVE',
+          }),
+        (err: any) => err?.status === 409,
+      );
     } finally {
       globalThis.fetch = originalFetch;
       if (originalAiServiceUrl === undefined) delete process.env.AI_SERVICE_URL;
@@ -355,5 +400,150 @@ describe('wiki RAG scope, HITL Auto-Wiki diff, and /api/v1/jobs (real PostgreSQL
       headers: { Authorization: `Bearer ${memberAToken}` },
     });
     assert.equal(secondCancel.status, 409);
+  });
+
+  it('blocks board members without RESTRICTED wiki access from seeing UPDATE_WIKI_PAGE proposals via listBoardProposals & getBoardProposal', async () => {
+    const restrictedMember = await prisma.user.create({
+      data: { email: `wiki-rag-unauth-${suffix}@test.local`, fullName: 'Unauth Board Member' },
+    });
+    await prisma.workspaceMembership.create({
+      data: { workspaceId, userId: restrictedMember.id, role: WorkspaceRole.MEMBER },
+    });
+    await prisma.boardMembership.create({
+      data: {
+        boardId: boardAId,
+        userId: restrictedMember.id,
+        role: BoardRole.MEMBER,
+        functionalRole: 'QA_TESTER',
+      },
+    });
+
+    const restrictedPage = await createWikiPage(ownerId, workspaceId, {
+      title: `Secret Exec Spec ${suffix}`,
+      boardId: boardAId,
+      visibility: WikiVisibility.RESTRICTED,
+      allowedUserIds: [memberAId],
+      contentMarkdown: 'Top-secret roadmap.',
+    });
+
+    const proposal = await prisma.aiProposal.create({
+      data: {
+        workspaceId,
+        boardId: boardAId,
+        requestedBy: memberAId,
+        actionType: AiActionType.UPDATE_WIKI_PAGE,
+        status: AiProposalStatus.PENDING,
+        summary: `Update Wiki Page: ${restrictedPage.title}`,
+        reason: 'Confidential diff summary',
+        payloadJson: {
+          pageId: restrictedPage.id,
+          workspaceId,
+          baseVersion: restrictedPage.version,
+          title: restrictedPage.title,
+          previousContentMarkdown: 'Top-secret roadmap.',
+          proposedContentMarkdown: 'Top-secret roadmap v2.',
+          diffSummary: 'Confidential diff',
+          linkedCardKeys: [],
+          linkedPrUrls: [],
+        },
+        expiresAt: new Date(Date.now() + 3_600_000),
+      },
+    });
+
+    try {
+      // Authorized member A on the same board CAN see the proposal
+      const allowedList = await listBoardProposals(memberAId, boardAId);
+      assert.ok(allowedList.some((p) => p.id === proposal.id));
+      const allowedOne = await getBoardProposal(memberAId, boardAId, proposal.id);
+      assert.equal(allowedOne.id, proposal.id);
+
+      // Unauthorized member on the SAME board MUST NOT see it in list OR get
+      const deniedList = await listBoardProposals(restrictedMember.id, boardAId);
+      assert.equal(
+        deniedList.some((p) => p.id === proposal.id),
+        false,
+        'RESTRICTED wiki proposal must be filtered out of listBoardProposals',
+      );
+      await assert.rejects(
+        () => getBoardProposal(restrictedMember.id, boardAId, proposal.id),
+        (err: any) => err?.status === 403,
+      );
+    } finally {
+      await prisma.aiProposal.deleteMany({ where: { id: proposal.id } });
+      await prisma.boardMembership.deleteMany({
+        where: { boardId: boardAId, userId: restrictedMember.id },
+      });
+      await prisma.workspaceMembership.deleteMany({
+        where: { workspaceId, userId: restrictedMember.id },
+      });
+      await prisma.user.deleteMany({ where: { id: restrictedMember.id } });
+    }
+  });
+
+  it('caps processAutoWikiDiffJob request payload (max 50 cards/PRs, 200k markdown) and exits cleanly if cancelled', async () => {
+    const bigPage = await createWikiPage(ownerId, workspaceId, {
+      title: `Cap Test Page ${suffix}`,
+      boardId: boardAId,
+      visibility: WikiVisibility.BOARD,
+      contentMarkdown: 'x'.repeat(210_000),
+    });
+    const prUrls = Array.from(
+      { length: 60 },
+      (_, i) => `https://github.com/org/repo/pull/${i + 1}`,
+    );
+    await prisma.wikiLink.createMany({
+      data: prUrls.map((url) => ({
+        sourcePageId: bigPage.id,
+        targetPrUrl: url,
+        linkType: 'GITHUB_PR',
+      })),
+    });
+
+    const job = await prisma.asyncJobRun.create({
+      data: {
+        workspaceId,
+        boardId: boardAId,
+        type: 'AUTO_WIKI_DIFF',
+        status: AsyncJobStatus.QUEUED,
+        targetId: bigPage.id,
+        createdBy: ownerId,
+      },
+    });
+
+    const prevUrl = process.env.AI_SERVICE_URL;
+    const origFetch = globalThis.fetch;
+    let capturedBody: { current_markdown?: string; merged_prs?: unknown[] } | undefined;
+    process.env.AI_SERVICE_URL = 'http://ai-mock.local';
+    globalThis.fetch = (async (_url, init) => {
+      capturedBody = JSON.parse(String(init?.body)) as {
+        current_markdown?: string;
+        merged_prs?: unknown[];
+      };
+      // Simulate concurrent cancel before tx commit
+      await prisma.asyncJobRun.update({
+        where: { id: job.id },
+        data: { status: AsyncJobStatus.CANCELLED },
+      });
+      return new Response(
+        JSON.stringify({ summary: 'Update', proposed_markdown: 'Updated markdown' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    try {
+      const res = await processAutoWikiDiffJob({
+        jobRunId: job.id,
+        workspaceId,
+        pageId: bigPage.id,
+        requestedBy: ownerId,
+      });
+      assert.equal(capturedBody?.current_markdown?.length, 200_000);
+      assert.equal(capturedBody?.merged_prs?.length, 50);
+      assert.deepEqual(res, { skipped: true, reason: 'JOB_CANCELLED' });
+    } finally {
+      globalThis.fetch = origFetch;
+      if (prevUrl !== undefined) process.env.AI_SERVICE_URL = prevUrl;
+      else delete process.env.AI_SERVICE_URL;
+    }
   });
 });

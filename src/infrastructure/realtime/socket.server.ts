@@ -7,7 +7,10 @@ import { redis } from '../redis/client.js';
 import { prisma } from '../database/prisma.js';
 import { requireBoardAccess } from '../../shared/authorization/access.service.js';
 import { requireWorkspaceAccess } from '../../shared/authorization/access.service.js';
-import { loadUserWikiContext, canReadWikiPage } from '../../modules/wiki/services/wiki-rbac.service.js';
+import {
+  loadUserWikiContext,
+  canReadWikiPage,
+} from '../../modules/wiki/services/wiki-rbac.service.js';
 import { authenticate } from '../../modules/auth/services/token.service.js';
 import { parseCardId, moveCardSchema } from '../../modules/cards/dto/card.schema.js';
 import { moveCard } from '../../modules/cards/services/card.service.js';
@@ -157,7 +160,9 @@ async function authorizedWikiPageRoomSocketIds(
   workspaceId: string,
   pageId: string,
 ) {
-  const page = await prisma.wikiPage.findFirst({ where: { id: pageId, workspaceId, deletedAt: null } });
+  const page = await prisma.wikiPage.findFirst({
+    where: { id: pageId, workspaceId, deletedAt: null },
+  });
   if (!page) return [];
   return authorizedRoomSocketIds(io, room, async (userId) => {
     const access = await requireWorkspaceAccess(userId, workspaceId);
@@ -393,23 +398,37 @@ export async function attachSocketServer(httpServer: HttpServer) {
       io.to(USER_ROOM(userId)).emit('ai:proposal:updated', data),
     emitWikiIndexUpdated: (data) => {
       const room = data.boardId ? BOARD_ROOM(data.boardId) : WORKSPACE_ROOM(data.workspaceId);
-      void authorizedWikiPageRoomSocketIds(io, room, data.workspaceId, data.pageId).then((recipients) => {
-        if (recipients.length > 0) io.to(recipients).emit('wiki:index:updated', data);
-      });
+      void authorizedWikiPageRoomSocketIds(io, room, data.workspaceId, data.pageId).then(
+        (recipients) => {
+          if (recipients.length > 0) io.to(recipients).emit('wiki:index:updated', data);
+        },
+      );
     },
     emitAiJobUpdated: (data) => {
       const room = data.boardId ? BOARD_ROOM(data.boardId) : WORKSPACE_ROOM(data.workspaceId);
       void (async () => {
-        const creatorRecipients = await authorizedRoomSocketIds(io, USER_ROOM(data.createdBy), async (userId) => {
-          await requireWorkspaceAccess(userId, data.workspaceId);
-        });
+        const creatorRecipients = data.createdBy
+          ? await authorizedRoomSocketIds(io, USER_ROOM(data.createdBy), async (userId) => {
+              await requireWorkspaceAccess(userId, data.workspaceId);
+            })
+          : [];
         let roomRecipients: string[] = [];
         if (data.targetId) {
-          const page = await prisma.wikiPage.findFirst({ where: { id: data.targetId, workspaceId: data.workspaceId, deletedAt: null }, select: { id: true } });
+          const page = await prisma.wikiPage.findFirst({
+            where: { id: data.targetId, workspaceId: data.workspaceId, deletedAt: null },
+            select: { id: true },
+          });
           if (page) {
-            roomRecipients = await authorizedWikiPageRoomSocketIds(io, room, data.workspaceId, data.targetId);
+            roomRecipients = await authorizedWikiPageRoomSocketIds(
+              io,
+              room,
+              data.workspaceId,
+              data.targetId,
+            );
           } else if (data.boardId) {
-            roomRecipients = await authorizedRoomSocketIds(io, room, (userId) => requireBoardAccess(userId, data.boardId!));
+            roomRecipients = await authorizedRoomSocketIds(io, room, (userId) =>
+              requireBoardAccess(userId, data.boardId!),
+            );
           } else {
             roomRecipients = await authorizedRoomSocketIds(io, room, async (userId) => {
               const access = await requireWorkspaceAccess(userId, data.workspaceId);

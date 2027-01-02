@@ -16,10 +16,7 @@ import {
   type WikiReindexJobData,
   type WikiStaleCheckJobData,
 } from '../../../infrastructure/queue/queue.client.js';
-import {
-  emitAiJobUpdated,
-  emitWikiIndexUpdated,
-} from '../../../infrastructure/realtime/events.js';
+import { emitAiJobUpdated, emitWikiIndexUpdated } from '../../../infrastructure/realtime/events.js';
 import { accessErrors } from '../../../shared/authorization/access.errors.js';
 import { requireWorkspaceAccess } from '../../../shared/authorization/access.service.js';
 import { AppError } from '../../../shared/errors/app.error.js';
@@ -46,7 +43,10 @@ export function safeEnqueueWikiReindex(
   options?: { delayMs?: number },
 ): void {
   void enqueueWikiReindex(data, options).catch((error) => {
-    console.warn('[wiki-reindex] Could not enqueue job:', error instanceof Error ? error.message : error);
+    console.warn(
+      '[wiki-reindex] Could not enqueue job:',
+      error instanceof Error ? error.message : error,
+    );
   });
 }
 
@@ -62,14 +62,29 @@ export function safeEnqueueWikiStaleCheck(data: WikiStaleCheckJobData): void {
 export function safeDeleteWikiIndex(pageId: string): void {
   const baseUrl = process.env.AI_SERVICE_URL?.trim();
   if (!baseUrl) return;
-  const key = process.env.AI_SERVICE_API_KEY || process.env.INTERNAL_SERVICE_KEY || process.env.AI_INTERNAL_SECRET;
+  const key =
+    process.env.AI_SERVICE_API_KEY ||
+    process.env.INTERNAL_SERVICE_KEY ||
+    process.env.AI_INTERNAL_SECRET;
   void fetch(`${baseUrl.replace(/\/+$/, '')}/v1/wiki/pages/${encodeURIComponent(pageId)}`, {
     method: 'DELETE',
-    headers: key ? (process.env.AI_SERVICE_API_KEY ? { Authorization: `Bearer ${key}` } : { 'X-Internal-Service-Key': key }) : {},
+    headers: key
+      ? process.env.AI_SERVICE_API_KEY
+        ? { Authorization: `Bearer ${key}` }
+        : { 'X-Internal-Service-Key': key }
+      : {},
     signal: AbortSignal.timeout(15_000),
-  }).then((response) => {
-    if (!response.ok && response.status !== 404) throw new Error(`AI wiki delete responded with HTTP ${response.status}`);
-  }).catch((error) => console.warn('[wiki-index] Could not remove deleted page from AI index:', error instanceof Error ? error.message : error));
+  })
+    .then((response) => {
+      if (!response.ok && response.status !== 404)
+        throw new Error(`AI wiki delete responded with HTTP ${response.status}`);
+    })
+    .catch((error) =>
+      console.warn(
+        '[wiki-index] Could not remove deleted page from AI index:',
+        error instanceof Error ? error.message : error,
+      ),
+    );
 }
 
 function buildUniqueSlug(base: string, attempt: number): string {
@@ -133,7 +148,12 @@ export async function processWikiReindexJob(
   meta?: { isFinalAttempt?: boolean },
 ) {
   const existing = await prisma.wikiPage.findFirst({
-    where: { id: data.pageId, workspaceId: data.workspaceId, deletedAt: null, version: data.version },
+    where: {
+      id: data.pageId,
+      workspaceId: data.workspaceId,
+      deletedAt: null,
+      version: data.version,
+    },
   });
   if (!existing) {
     return { skipped: true, reason: 'PAGE_NOT_FOUND_OR_DELETED' };
@@ -148,8 +168,10 @@ export async function processWikiReindexJob(
   notifyWikiIndex(indexing);
 
   const aiServiceUrl = process.env.AI_SERVICE_URL?.trim();
+  let chunkCount: number;
   try {
-    if (!aiServiceUrl) throw new Error('AI_SERVICE_URL is not configured; wiki indexing cannot complete');
+    if (!aiServiceUrl)
+      throw new Error('AI_SERVICE_URL is not configured; wiki indexing cannot complete');
     {
       const response = await fetch(`${aiServiceUrl.replace(/\/+$/, '')}/v1/wiki/index-page`, {
         method: 'POST',
@@ -161,7 +183,7 @@ export async function processWikiReindexJob(
               ? { 'X-Internal-Service-Key': process.env.INTERNAL_SERVICE_KEY }
               : process.env.AI_INTERNAL_SECRET
                 ? { 'X-Internal-Secret': process.env.AI_INTERNAL_SECRET }
-            : {}),
+                : {}),
         },
         body: JSON.stringify({
           page_id: existing.id,
@@ -184,8 +206,9 @@ export async function processWikiReindexJob(
         chunk_count?: number;
       } | null;
       const reportedCount = payload?.chunk_count;
-      if (typeof reportedCount !== 'number' || !Number.isFinite(reportedCount)) throw new Error('AI wiki index response omitted chunk_count');
-      var chunkCount = Math.max(0, Math.floor(reportedCount));
+      if (typeof reportedCount !== 'number' || !Number.isFinite(reportedCount))
+        throw new Error('AI wiki index response omitted chunk_count');
+      chunkCount = Math.max(0, Math.floor(reportedCount));
     }
 
     const readyResult = await prisma.wikiPage.updateMany({
@@ -211,7 +234,8 @@ export async function processWikiReindexJob(
           indexError: message,
         },
       });
-      if (failedResult.count) notifyWikiIndex(await prisma.wikiPage.findUniqueOrThrow({ where: { id: existing.id } }));
+      if (failedResult.count)
+        notifyWikiIndex(await prisma.wikiPage.findUniqueOrThrow({ where: { id: existing.id } }));
     }
     throw error;
   }
@@ -266,9 +290,9 @@ export async function processWikiConvertJob(data: WikiConvertJobData) {
       data: { progress: 60 },
     });
 
-    const { page: createdPage, completedJob } = await prisma.$transaction(async (tx) => {
+    const createdPage = await prisma.$transaction(async (tx) => {
       let chosenSlug: string | undefined;
-      for (let attempt = 0; ; attempt++) {
+      for (let attempt = 0; attempt < 100; attempt++) {
         const candidate = buildUniqueSlug(baseSlug, attempt);
         const existing = await tx.wikiPage.findFirst({
           where: {
@@ -328,21 +352,30 @@ export async function processWikiConvertJob(data: WikiConvertJobData) {
           error: null,
         },
       });
-      if (!completedCount.count) throw new Error('Wiki conversion job was cancelled');
+      if (!completedCount.count) {
+        return { cancelled: true as const };
+      }
       const completed = await tx.asyncJobRun.findUniqueOrThrow({ where: { id: data.jobRunId } });
 
-      return { page, completedJob: completed };
+      return { cancelled: false as const, page, completedJob: completed };
     });
-    notifyAsyncJob(completedJob);
+    if (createdPage.cancelled) {
+      return { skipped: true, reason: 'JOB_CANCELLED' };
+    }
+    notifyAsyncJob(createdPage.completedJob);
 
     safeEnqueueWikiReindex({
-      pageId: createdPage.id,
-      workspaceId: createdPage.workspaceId,
-      boardId: createdPage.boardId,
-      version: createdPage.version,
+      pageId: createdPage.page.id,
+      workspaceId: createdPage.page.workspaceId,
+      boardId: createdPage.page.boardId,
+      version: createdPage.page.version,
     });
 
-    return { pageId: createdPage.id, slug: createdPage.slug, title: createdPage.title };
+    return {
+      pageId: createdPage.page.id,
+      slug: createdPage.page.slug,
+      title: createdPage.page.title,
+    };
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Document conversion failed';
     const failedCount = await prisma.asyncJobRun.updateMany({
@@ -353,7 +386,8 @@ export async function processWikiConvertJob(data: WikiConvertJobData) {
         completedAt: new Date(),
       },
     });
-    if (failedCount.count) notifyAsyncJob(await prisma.asyncJobRun.findUniqueOrThrow({ where: { id: data.jobRunId } }));
+    if (failedCount.count)
+      notifyAsyncJob(await prisma.asyncJobRun.findUniqueOrThrow({ where: { id: data.jobRunId } }));
     throw error;
   }
 }
@@ -515,7 +549,7 @@ export async function requestManualWikiReindex(
   });
   notifyWikiIndex(updated);
 
-  const jobId = `wiki-reindex-${page.id}`;
+  const jobId = `wiki-reindex-${page.id}-${page.version}`;
   await enqueueWikiReindex(
     { pageId: page.id, workspaceId, boardId: page.boardId, version: page.version },
     { delayMs: 0 },
@@ -540,10 +574,7 @@ export async function requestConvertDocumentToWikiPage(
   });
   if (!document) throw accessErrors.notFound('Knowledge document');
 
-  if (
-    ctx.wsRole !== WorkspaceRole.OWNER &&
-    !ctx.boardMembershipsByBoardId.has(document.boardId)
-  ) {
+  if (ctx.wsRole !== WorkspaceRole.OWNER && !ctx.boardMembershipsByBoardId.has(document.boardId)) {
     throw accessErrors.forbidden();
   }
 
@@ -579,11 +610,7 @@ export async function requestConvertDocumentToWikiPage(
   return { jobId: jobRun.id, status: jobRun.status };
 }
 
-export async function getAsyncJobRunById(
-  userId: string,
-  workspaceId: string,
-  jobId: string,
-) {
+export async function getAsyncJobRunById(userId: string, workspaceId: string, jobId: string) {
   const access = await requireWorkspaceAccess(userId, workspaceId);
   const ctx = await loadUserWikiContext(userId, workspaceId, access.role);
 
@@ -600,20 +627,19 @@ export async function getAsyncJobRunById(
     throw accessErrors.forbidden();
   }
 
-  if (ctx.wsRole !== WorkspaceRole.OWNER && job.createdBy !== userId) throw accessErrors.forbidden();
+  if (ctx.wsRole !== WorkspaceRole.OWNER && job.createdBy !== userId)
+    throw accessErrors.forbidden();
   if (job.type === 'AUTO_WIKI_DIFF' && job.targetId) {
-    const page = await prisma.wikiPage.findFirst({ where: { id: job.targetId, workspaceId, deletedAt: null } });
+    const page = await prisma.wikiPage.findFirst({
+      where: { id: job.targetId, workspaceId, deletedAt: null },
+    });
     if (!page || !canReadWikiPage(page, ctx)) throw accessErrors.forbidden();
   }
 
   return job;
 }
 
-export async function dismissWikiPageStale(
-  userId: string,
-  workspaceId: string,
-  pageId: string,
-) {
+export async function dismissWikiPageStale(userId: string, workspaceId: string, pageId: string) {
   const access = await requireWorkspaceAccess(userId, workspaceId);
   if (access.archivedAt) throw accessErrors.archived();
   if (access.isFrozen) throw accessErrors.frozen();
