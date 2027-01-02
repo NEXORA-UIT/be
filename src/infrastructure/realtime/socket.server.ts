@@ -12,8 +12,10 @@ import { parseCardId, moveCardSchema } from '../../modules/cards/dto/card.schema
 import { moveCard } from '../../modules/cards/services/card.service.js';
 import {
   registerRealtimeGateway,
+  type AiJobUpdatedPayload,
   type AiProposalUpdatedPayload,
   type BoardChangeEvent,
+  type WikiIndexUpdatedPayload,
 } from './events.js';
 
 const SOCKET_PATH = '/realtime/socket.io';
@@ -44,6 +46,8 @@ type ServerEvents = {
   }) => void;
   'notifications:changed': (event: { change: 'notifications' }) => void;
   'ai:proposal:updated': (event: AiProposalUpdatedPayload) => void;
+  'wiki:index:updated': (event: WikiIndexUpdatedPayload) => void;
+  'ai:job:updated': (event: AiJobUpdatedPayload) => void;
   'session:expired': () => void;
 };
 
@@ -371,6 +375,14 @@ export async function attachSocketServer(httpServer: HttpServer) {
       io.to(USER_ROOM(userId)).emit('notifications:changed', { change }),
     emitAiProposalUpdated: (userId, data) =>
       io.to(USER_ROOM(userId)).emit('ai:proposal:updated', data),
+    emitWikiIndexUpdated: (data) => {
+      const room = data.boardId ? BOARD_ROOM(data.boardId) : WORKSPACE_ROOM(data.workspaceId);
+      io.to(room).emit('wiki:index:updated', data);
+    },
+    emitAiJobUpdated: (data) => {
+      const room = data.boardId ? BOARD_ROOM(data.boardId) : WORKSPACE_ROOM(data.workspaceId);
+      io.to(room).emit('ai:job:updated', data);
+    },
     disconnectSession: async (refreshTokenId) => {
       await io.in(SESSION_ROOM(refreshTokenId)).disconnectSockets(true);
     },

@@ -1,16 +1,21 @@
 import { Router } from 'express';
 import { requireAuth } from '../../auth/middlewares/require-auth.middleware.js';
 import {
+  convertDocumentToWikiPageController,
   createWikiPageController,
   deleteWikiPageController,
+  dismissWikiPageStaleController,
   getWikiGraphController,
+  getWikiJobController,
   getWikiPageController,
   getWikiTreeController,
   listWikiPageVersionsController,
   listWikiTrashController,
+  reindexWikiPageController,
   restoreWikiPageController,
   rollbackWikiPageController,
   seedWikiStructureController,
+  triggerWikiStaleCheckController,
   updateWikiPageController,
 } from '../controllers/wiki.controller.js';
 
@@ -40,3 +45,20 @@ wikiRouter.post(
   requireAuth,
   rollbackWikiPageController,
 );
+wikiRouter.post(
+  '/workspaces/:wsId/wiki/pages/:pageId/reindex',
+  requireAuth,
+  reindexWikiPageController,
+);
+wikiRouter.post(
+  '/workspaces/:wsId/wiki/pages/:pageId/stale/dismiss',
+  requireAuth,
+  dismissWikiPageStaleController,
+);
+wikiRouter.post(
+  '/workspaces/:wsId/wiki/documents/:docId/convert-to-page',
+  requireAuth,
+  convertDocumentToWikiPageController,
+);
+wikiRouter.get('/workspaces/:wsId/wiki/jobs/:jobId', requireAuth, getWikiJobController);
+wikiRouter.post('/workspaces/:wsId/wiki/stale-check', requireAuth, triggerWikiStaleCheckController);

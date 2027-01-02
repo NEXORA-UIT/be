@@ -17,11 +17,35 @@ export type AiProposalUpdatedPayload = {
   conversationId?: string | null;
 };
 
+export type WikiIndexUpdatedPayload = {
+  pageId: string;
+  workspaceId: string;
+  boardId: string | null;
+  indexStatus: 'IDLE' | 'QUEUED' | 'INDEXING' | 'READY' | 'FAILED';
+  chunkCount: number;
+  indexError: string | null;
+  lastIndexedAt: string | null;
+};
+
+export type AiJobUpdatedPayload = {
+  jobId: string;
+  workspaceId: string;
+  boardId: string | null;
+  type: string;
+  status: 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED';
+  progress: number;
+  targetId: string | null;
+  resultJson: unknown;
+  error: string | null;
+};
+
 type RealtimeGateway = {
   emitBoardChange: (event: BoardChangeEvent) => Promise<void>;
   emitWorkspaceChange: (workspaceId: string, change: string) => Promise<void>;
   emitUserChange: (userId: string, change: 'notifications') => void;
   emitAiProposalUpdated: (userId: string, data: AiProposalUpdatedPayload) => void;
+  emitWikiIndexUpdated?: (data: WikiIndexUpdatedPayload) => void;
+  emitAiJobUpdated?: (data: AiJobUpdatedPayload) => void;
   disconnectSession: (refreshTokenId: string) => Promise<void>;
   disconnectUser: (userId: string) => Promise<void>;
   disconnectBoard: (boardId: string) => Promise<void>;
@@ -54,6 +78,14 @@ export function emitUserChange(userId: string, change: 'notifications') {
 
 export function emitAiProposalUpdated(userId: string, data: AiProposalUpdatedPayload) {
   gateway?.emitAiProposalUpdated(userId, data);
+}
+
+export function emitWikiIndexUpdated(data: WikiIndexUpdatedPayload) {
+  gateway?.emitWikiIndexUpdated?.(data);
+}
+
+export function emitAiJobUpdated(data: AiJobUpdatedPayload) {
+  gateway?.emitAiJobUpdated?.(data);
 }
 
 export async function emitWorkspaceChange(workspaceId: string, change: string) {

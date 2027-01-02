@@ -1,4 +1,4 @@
-import { Prisma, WikiLinkType, WikiVisibility, WorkspaceRole } from '@prisma/client';
+import { Prisma, WikiIndexStatus, WikiLinkType, WikiVisibility, WorkspaceRole } from '@prisma/client';
 import { prisma } from '../../../infrastructure/database/prisma.js';
 import { accessErrors } from '../../../shared/authorization/access.errors.js';
 import { requireWorkspaceAccess } from '../../../shared/authorization/access.service.js';
@@ -18,6 +18,7 @@ import {
   loadUserWikiContext,
   type UserWikiContext,
 } from './wiki-rbac.service.js';
+import { safeEnqueueWikiReindex } from './wiki-async.service.js';
 
 const STARTER_WIKI_PAGES = [
   {
@@ -101,6 +102,8 @@ const wikiPageSummarySelect = {
   indexStatus: true,
   lastIndexedAt: true,
   chunkCount: true,
+  isPotentiallyStale: true,
+  staleReason: true,
   version: true,
   createdBy: true,
   updatedBy: true,
@@ -408,14 +411,14 @@ export async function createWikiPage(
   const contentMarkdown = input.contentMarkdown ?? '';
 
   try {
-    return await prisma.$transaction(async (tx) => {
+    const created = await prisma.$transaction(async (tx) => {
       if (input.parentId) {
         await assertValidParent(tx, workspaceId, input.parentId);
       }
 
       await assertSlugAvailable(tx, workspaceId, boardId, slug);
 
-      const created = await tx.wikiPage.create({
+      const createdPage = await tx.wikiPage.create({
         data: {
           workspaceId,
           boardId,
@@ -427,6 +430,7 @@ export async function createWikiPage(
           allowedUserIds: input.allowedUserIds ?? [],
           allowedFunctionalRoles: input.allowedFunctionalRoles ?? [],
           isPinned: input.isPinned ?? false,
+          indexStatus: WikiIndexStatus.QUEUED,
           version: 1,
           createdBy: userId,
           updatedBy: userId,
@@ -435,23 +439,31 @@ export async function createWikiPage(
 
       await tx.wikiPageVersion.create({
         data: {
-          pageId: created.id,
+          pageId: createdPage.id,
           version: 1,
-          title: created.title,
-          contentMarkdown: created.contentMarkdown,
+          title: createdPage.title,
+          contentMarkdown: createdPage.contentMarkdown,
           editedBy: userId,
         },
       });
 
       await syncWikiLinksInTx(tx, {
-        sourcePageId: created.id,
+        sourcePageId: createdPage.id,
         workspaceId,
-        boardId: created.boardId,
-        contentMarkdown: created.contentMarkdown,
+        boardId: createdPage.boardId,
+        contentMarkdown: createdPage.contentMarkdown,
       });
 
-      return created;
+      return createdPage;
     });
+
+    safeEnqueueWikiReindex({
+      pageId: created.id,
+      workspaceId: created.workspaceId,
+      boardId: created.boardId,
+    });
+
+    return created;
   } catch (error) {
     if (isSlugUniqueConstraintError(error)) {
       throw new AppError(
@@ -598,7 +610,7 @@ export async function updateWikiPage(
   const ctx = await loadUserWikiContext(userId, workspaceId, access.role);
 
   try {
-    return await prisma.$transaction(async (tx) => {
+    const updated = await prisma.$transaction(async (tx) => {
       const existing = await tx.wikiPage.findFirst({
         where: { id: pageId, workspaceId, deletedAt: null },
       });
@@ -659,6 +671,9 @@ export async function updateWikiPage(
           allowedUserIds: input.allowedUserIds ?? existing.allowedUserIds,
           allowedFunctionalRoles: input.allowedFunctionalRoles ?? existing.allowedFunctionalRoles,
           isPinned: input.isPinned ?? existing.isPinned,
+          indexStatus: WikiIndexStatus.QUEUED,
+          indexError: null,
+          ...(contentChanged ? { isPotentiallyStale: false, staleReason: null } : {}),
           version: nextVersion,
           updatedBy: userId,
         },
@@ -694,6 +709,14 @@ export async function updateWikiPage(
 
       return updated;
     });
+
+    safeEnqueueWikiReindex({
+      pageId: updated.id,
+      workspaceId: updated.workspaceId,
+      boardId: updated.boardId,
+    });
+
+    return updated;
   } catch (error) {
     if (isVersionUniqueConstraintError(error)) {
       throw new AppError(
@@ -738,7 +761,7 @@ export async function restoreWikiPage(userId: string, workspaceId: string, pageI
   const ctx = await loadUserWikiContext(userId, workspaceId, access.role);
 
   try {
-    return await prisma.$transaction(async (tx) => {
+    const restored = await prisma.$transaction(async (tx) => {
       const existing = await tx.wikiPage.findFirst({
         where: { id: pageId, workspaceId, deletedAt: { not: null } },
       });
@@ -747,23 +770,33 @@ export async function restoreWikiPage(userId: string, workspaceId: string, pageI
 
       await assertSlugAvailable(tx, workspaceId, existing.boardId, existing.slug, pageId);
 
-      const restored = await tx.wikiPage.update({
+      const nextPage = await tx.wikiPage.update({
         where: { id: pageId },
         data: {
           deletedAt: null,
+          indexStatus: WikiIndexStatus.QUEUED,
+          indexError: null,
           updatedBy: userId,
         },
       });
 
       await syncWikiLinksInTx(tx, {
-        sourcePageId: restored.id,
+        sourcePageId: nextPage.id,
         workspaceId,
-        boardId: restored.boardId,
-        contentMarkdown: restored.contentMarkdown,
+        boardId: nextPage.boardId,
+        contentMarkdown: nextPage.contentMarkdown,
       });
 
-      return restored;
+      return nextPage;
     });
+
+    safeEnqueueWikiReindex({
+      pageId: restored.id,
+      workspaceId: restored.workspaceId,
+      boardId: restored.boardId,
+    });
+
+    return restored;
   } catch (error) {
     if (isSlugUniqueConstraintError(error)) {
       throw new AppError(
@@ -807,7 +840,7 @@ export async function rollbackWikiPage(
   const ctx = await loadUserWikiContext(userId, workspaceId, access.role);
 
   try {
-    return await prisma.$transaction(async (tx) => {
+    const rolledBack = await prisma.$transaction(async (tx) => {
       const existing = await tx.wikiPage.findFirst({
         where: { id: pageId, workspaceId, deletedAt: null },
       });
@@ -845,6 +878,10 @@ export async function rollbackWikiPage(
         data: {
           title: targetSnapshot.title,
           contentMarkdown: targetSnapshot.contentMarkdown,
+          indexStatus: WikiIndexStatus.QUEUED,
+          indexError: null,
+          isPotentiallyStale: false,
+          staleReason: null,
           version: nextVersion,
           updatedBy: userId,
         },
@@ -878,6 +915,14 @@ export async function rollbackWikiPage(
 
       return updated;
     });
+
+    safeEnqueueWikiReindex({
+      pageId: rolledBack.id,
+      workspaceId: rolledBack.workspaceId,
+      boardId: rolledBack.boardId,
+    });
+
+    return rolledBack;
   } catch (error) {
     if (isVersionUniqueConstraintError(error)) {
       throw new AppError(

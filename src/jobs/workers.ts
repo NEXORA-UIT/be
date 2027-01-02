@@ -1,12 +1,22 @@
 import { Worker } from 'bullmq';
 import {
+  AI_BACKGROUND_JOBS_QUEUE_NAME,
   bullConnection,
   closeQueues,
   EMAIL_QUEUE_NAME,
   getMaintenanceQueue,
   MAINTENANCE_QUEUE_NAME,
+  WIKI_CONVERT_QUEUE_NAME,
+  WIKI_REINDEX_QUEUE_NAME,
+  WIKI_STALE_CHECK_QUEUE_NAME,
 } from '../infrastructure/queue/queue.client.js';
 import { sendEmail } from '../infrastructure/email/email.client.js';
+import {
+  processAiBackgroundJob,
+  processWikiConvertJob,
+  processWikiReindexJob,
+  processWikiStaleCheckJob,
+} from '../modules/wiki/services/wiki-async.service.js';
 import { runScheduledJobs } from './scheduled-jobs.js';
 
 const WORKER_CONCURRENCY = 5;
@@ -36,7 +46,44 @@ export async function startWorkers() {
     { connection: bullConnection, concurrency: 1 },
   );
 
-  for (const worker of [emailWorker, maintenanceWorker]) {
+  const wikiReindexWorker = new Worker(
+    WIKI_REINDEX_QUEUE_NAME,
+    async (job) => {
+      const maxAttempts = job.opts.attempts ?? 3;
+      const isFinalAttempt = job.attemptsMade + 1 >= maxAttempts;
+      return processWikiReindexJob(job.data, { isFinalAttempt });
+    },
+    { connection: bullConnection, concurrency: WORKER_CONCURRENCY },
+  );
+
+  const wikiConvertWorker = new Worker(
+    WIKI_CONVERT_QUEUE_NAME,
+    async (job) => processWikiConvertJob(job.data),
+    { connection: bullConnection, concurrency: 2 },
+  );
+
+  const wikiStaleCheckWorker = new Worker(
+    WIKI_STALE_CHECK_QUEUE_NAME,
+    async (job) => processWikiStaleCheckJob(job.data),
+    { connection: bullConnection, concurrency: 2 },
+  );
+
+  const aiBackgroundJobsWorker = new Worker(
+    AI_BACKGROUND_JOBS_QUEUE_NAME,
+    async (job) => processAiBackgroundJob(job.data),
+    { connection: bullConnection, concurrency: 2 },
+  );
+
+  const allWorkers = [
+    emailWorker,
+    maintenanceWorker,
+    wikiReindexWorker,
+    wikiConvertWorker,
+    wikiStaleCheckWorker,
+    aiBackgroundJobsWorker,
+  ];
+
+  for (const worker of allWorkers) {
     worker.on('failed', (job, error) => {
       console.error('Background job attempt failed:', {
         queue: worker.name,
@@ -58,7 +105,7 @@ export async function startWorkers() {
 
   return {
     close: async () => {
-      await Promise.all([emailWorker.close(), maintenanceWorker.close()]);
+      await Promise.all(allWorkers.map((worker) => worker.close()));
       await closeQueues();
     },
   };
