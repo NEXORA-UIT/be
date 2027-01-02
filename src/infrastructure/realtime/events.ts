@@ -32,7 +32,7 @@ export type AiJobUpdatedPayload = {
   workspaceId: string;
   boardId: string | null;
   type: string;
-  status: 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED';
+  status: 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
   progress: number;
   targetId: string | null;
   resultJson: unknown;

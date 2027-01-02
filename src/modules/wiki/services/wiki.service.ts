@@ -18,7 +18,7 @@ import {
   loadUserWikiContext,
   type UserWikiContext,
 } from './wiki-rbac.service.js';
-import { safeEnqueueWikiReindex } from './wiki-async.service.js';
+import { safeDeleteWikiIndex, safeEnqueueWikiReindex } from './wiki-async.service.js';
 
 const STARTER_WIKI_PAGES = [
   {
@@ -160,6 +160,7 @@ async function assertValidParent(
   tx: TxClient,
   workspaceId: string,
   parentId: string,
+  ctx: UserWikiContext,
   selfId?: string,
 ): Promise<void> {
   if (selfId && parentId === selfId) {
@@ -176,10 +177,10 @@ async function assertValidParent(
     }
     visited.add(currentId);
 
-    const parent: { id: string; workspaceId: string; parentId: string | null; deletedAt: Date | null } | null =
+    const parent: { id: string; workspaceId: string; parentId: string | null; deletedAt: Date | null; boardId: string | null; visibility: WikiVisibility; allowedUserIds: string[]; allowedFunctionalRoles: string[]; createdBy: string } | null =
       await tx.wikiPage.findUnique({
         where: { id: currentId },
-        select: { id: true, workspaceId: true, parentId: true, deletedAt: true },
+        select: { id: true, workspaceId: true, parentId: true, deletedAt: true, boardId: true, visibility: true, allowedUserIds: true, allowedFunctionalRoles: true, createdBy: true },
       });
 
     if (!parent || parent.workspaceId !== workspaceId || parent.deletedAt) {
@@ -188,6 +189,8 @@ async function assertValidParent(
       }
       break;
     }
+
+    if (currentId === parentId && !canReadWikiPage(parent, ctx)) throw accessErrors.notFound('Parent wiki page');
 
     currentId = parent.parentId;
   }
@@ -261,7 +264,7 @@ export async function syncWikiLinksInTx(
       const target =
         (boardId ? candidates.find((c) => c.boardId === boardId) : undefined) ??
         candidates.find((c) => c.boardId === null) ??
-        candidates[0]!;
+        candidates.sort((a, b) => a.id.localeCompare(b.id))[0]!;
 
       if (target.id === sourcePageId || seenTargetPageIds.has(target.id)) continue;
       seenTargetPageIds.add(target.id);
@@ -326,6 +329,7 @@ export async function syncWikiLinksInTx(
 export async function getWikiTree(userId: string, workspaceId: string, query: WikiTreeQuery) {
   const access = await requireWorkspaceAccess(userId, workspaceId);
   const ctx = await loadUserWikiContext(userId, workspaceId, access.role);
+  if (query.boardId) await assertBoardScopeAccess(query.boardId, workspaceId, ctx);
 
   const [allPages, boards] = await Promise.all([
     prisma.wikiPage.findMany({
@@ -413,7 +417,7 @@ export async function createWikiPage(
   try {
     const created = await prisma.$transaction(async (tx) => {
       if (input.parentId) {
-        await assertValidParent(tx, workspaceId, input.parentId);
+        await assertValidParent(tx, workspaceId, input.parentId, ctx);
       }
 
       await assertSlugAvailable(tx, workspaceId, boardId, slug);
@@ -461,6 +465,7 @@ export async function createWikiPage(
       pageId: created.id,
       workspaceId: created.workspaceId,
       boardId: created.boardId,
+      version: created.version,
     });
 
     return created;
@@ -631,6 +636,9 @@ export async function updateWikiPage(
       }
 
       const nextVisibility = input.visibility ?? existing.visibility;
+      if (existing.boardId !== null && nextBoardId === null && ctx.wsRole !== WorkspaceRole.OWNER) {
+        throw accessErrors.forbidden();
+      }
       if (nextVisibility === WikiVisibility.BOARD && !nextBoardId) {
         throw new AppError(
           400,
@@ -640,7 +648,7 @@ export async function updateWikiPage(
       }
 
       if (input.parentId !== undefined && input.parentId !== null) {
-        await assertValidParent(tx, workspaceId, input.parentId, pageId);
+        await assertValidParent(tx, workspaceId, input.parentId, ctx, pageId);
       }
 
       const nextSlug = input.slug ?? existing.slug;
@@ -714,6 +722,7 @@ export async function updateWikiPage(
       pageId: updated.id,
       workspaceId: updated.workspaceId,
       boardId: updated.boardId,
+      version: updated.version,
     });
 
     return updated;
@@ -740,20 +749,19 @@ export async function softDeleteWikiPage(userId: string, workspaceId: string, pa
   const access = await requireWritableWorkspace(userId, workspaceId);
   const ctx = await loadUserWikiContext(userId, workspaceId, access.role);
 
-  const existing = await prisma.wikiPage.findFirst({
-    where: { id: pageId, workspaceId, deletedAt: null },
+  const deleted = await prisma.$transaction(async (tx) => {
+    const existing = await tx.wikiPage.findFirst({ where: { id: pageId, workspaceId, deletedAt: null } });
+    if (!existing) throw accessErrors.notFound('Wiki page');
+    if (!canWriteWikiPage(existing, ctx)) throw accessErrors.forbidden();
+    const result = await tx.wikiPage.updateMany({
+      where: { id: pageId, workspaceId, deletedAt: null, version: existing.version },
+      data: { deletedAt: new Date(), updatedBy: userId, version: { increment: 1 } },
+    });
+    if (!result.count) throw new AppError(409, ERROR_CODE.conflict, 'Wiki page was updated by another session. Please refresh and try again.');
+    return tx.wikiPage.findUniqueOrThrow({ where: { id: pageId }, select: wikiPageSummarySelect });
   });
-  if (!existing) throw accessErrors.notFound('Wiki page');
-  if (!canWriteWikiPage(existing, ctx)) throw accessErrors.forbidden();
-
-  return prisma.wikiPage.update({
-    where: { id: pageId },
-    data: {
-      deletedAt: new Date(),
-      updatedBy: userId,
-    },
-    select: wikiPageSummarySelect,
-  });
+  safeDeleteWikiIndex(pageId);
+  return deleted;
 }
 
 export async function restoreWikiPage(userId: string, workspaceId: string, pageId: string) {
@@ -770,30 +778,34 @@ export async function restoreWikiPage(userId: string, workspaceId: string, pageI
 
       await assertSlugAvailable(tx, workspaceId, existing.boardId, existing.slug, pageId);
 
-      const nextPage = await tx.wikiPage.update({
-        where: { id: pageId },
+      const restoreResult = await tx.wikiPage.updateMany({
+        where: { id: pageId, workspaceId, deletedAt: existing.deletedAt, version: existing.version },
         data: {
           deletedAt: null,
           indexStatus: WikiIndexStatus.QUEUED,
           indexError: null,
           updatedBy: userId,
+          version: { increment: 1 },
         },
       });
+      if (!restoreResult.count) throw new AppError(409, ERROR_CODE.conflict, 'Wiki page was updated by another session. Please refresh and try again.');
+      const restored = await tx.wikiPage.findUniqueOrThrow({ where: { id: pageId } });
 
       await syncWikiLinksInTx(tx, {
-        sourcePageId: nextPage.id,
+        sourcePageId: restored.id,
         workspaceId,
-        boardId: nextPage.boardId,
-        contentMarkdown: nextPage.contentMarkdown,
+        boardId: restored.boardId,
+        contentMarkdown: restored.contentMarkdown,
       });
 
-      return nextPage;
+      return restored;
     });
 
     safeEnqueueWikiReindex({
       pageId: restored.id,
       workspaceId: restored.workspaceId,
       boardId: restored.boardId,
+      version: restored.version,
     });
 
     return restored;
@@ -822,9 +834,10 @@ export async function listWikiPageVersions(userId: string, workspaceId: string, 
   return prisma.wikiPageVersion.findMany({
     where: { pageId },
     orderBy: { version: 'desc' },
+    take: 50,
     include: {
       editor: {
-        select: { id: true, fullName: true, email: true, avatarUrl: true },
+        select: { id: true, fullName: true, avatarUrl: true },
       },
     },
   });
@@ -920,6 +933,7 @@ export async function rollbackWikiPage(
       pageId: rolledBack.id,
       workspaceId: rolledBack.workspaceId,
       boardId: rolledBack.boardId,
+      version: rolledBack.version,
     });
 
     return rolledBack;
@@ -1074,7 +1088,7 @@ export async function getWikiGraph(userId: string, workspaceId: string) {
 export async function seedWikiStructure(userId: string, workspaceId: string) {
   await requireWritableWorkspace(userId, workspaceId);
 
-  return prisma.$transaction(async (tx) => {
+  try { return await prisma.$transaction(async (tx) => {
     const slugs = STARTER_WIKI_PAGES.map((page) => page.slug);
     const existingPages = await tx.wikiPage.findMany({
       where: {
@@ -1142,5 +1156,8 @@ export async function seedWikiStructure(userId: string, workspaceId: string) {
       existing: existingPages.length,
       pages: allStarterPages,
     };
-  });
+  }); } catch (error) {
+    if (isSlugUniqueConstraintError(error)) return seedWikiStructure(userId, workspaceId);
+    throw error;
+  }
 }
