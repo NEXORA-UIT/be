@@ -219,6 +219,14 @@ export function createRealtimeMutationMiddleware(
     if (resource === 'boards' && subresource === 'ai') {
       return next();
     }
+    // Skip bulk card mutations (bulk-card.service.ts emits once only when cards actually change)
+    if (
+      resource === 'boards' &&
+      subresource?.toLowerCase() === 'cards' &&
+      memberId?.toLowerCase() === 'bulk'
+    ) {
+      return next();
+    }
 
     const isBoardDelete = resource === 'boards' && request.method === 'DELETE' && id;
     const isBoardArchive =

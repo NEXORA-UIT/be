@@ -70,6 +70,53 @@ export type UpdateCardDto = z.infer<typeof updateCardSchema>;
 export type MoveCardDto = z.infer<typeof moveCardSchema>;
 export type CardListQuery = z.infer<typeof cardListQuerySchema>;
 
+const normalizedUuidSchema = z
+  .string()
+  .uuid()
+  .transform((value) => value.toLowerCase());
+
+const bulkCardItemSchema = z.strictObject({
+  cardId: normalizedUuidSchema,
+  updatedAt: dateSchema,
+});
+
+const bulkItemsSchema = z
+  .array(bulkCardItemSchema)
+  .min(1, 'Phải chọn ít nhất 1 Card')
+  .max(50, 'Tối đa 50 Card mỗi lần thao tác')
+  .refine((items) => new Set(items.map((item) => item.cardId.toLowerCase())).size === items.length, {
+    message: 'Danh sách cardId không được trùng lặp',
+  });
+
+export const bulkUpdateCardsSchema = z.discriminatedUnion('action', [
+  z.strictObject({
+    action: z.literal('MOVE'),
+    targetListId: normalizedUuidSchema,
+    items: bulkItemsSchema,
+  }),
+  z.strictObject({
+    action: z.literal('PRIORITY'),
+    priority: z.enum(CardPriority),
+    items: bulkItemsSchema,
+  }),
+  z.strictObject({
+    action: z.literal('ASSIGN'),
+    userId: normalizedUuidSchema,
+    items: bulkItemsSchema,
+  }),
+  z.strictObject({
+    action: z.literal('UNASSIGN'),
+    userId: normalizedUuidSchema,
+    items: bulkItemsSchema,
+  }),
+  z.strictObject({
+    action: z.literal('ARCHIVE'),
+    items: bulkItemsSchema,
+  }),
+]);
+
+export type BulkUpdateCardsDto = z.infer<typeof bulkUpdateCardsSchema>;
+
 function parseQuery<T>(schema: z.ZodType<T>, input: unknown, message: string): T {
   const result = schema.safeParse(input);
   if (!result.success) {

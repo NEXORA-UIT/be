@@ -151,4 +151,25 @@ describe('realtime mutation middleware', () => {
 
     assert.deepEqual(emitted, [['board-1', 'CARD_MOVED']]);
   });
+
+  it('skips /boards/:boardId/cards/bulk regardless of trailing slash or casing', async () => {
+    const emitted: unknown[] = [];
+    const middleware = createRealtimeMutationMiddleware({
+      resolveBoardId: async () => 'board-1',
+      resolveWorkspaceId: async () => undefined,
+      resolveBoardPmUsers: async () => [],
+      emitBoardChange: async (...args) => void emitted.push(args),
+      emitWorkspaceChange: async () => undefined,
+      emitUserChange: () => undefined,
+      disconnectBoard: async () => undefined,
+      disconnectWorkspace: async () => undefined,
+      disconnectUser: async () => undefined,
+    });
+
+    await finishRequest(middleware, '/boards/board-1/cards/bulk');
+    await finishRequest(middleware, '/boards/board-1/cards/bulk/');
+    await finishRequest(middleware, '/boards/board-1/CARDS/BULK');
+
+    assert.equal(emitted.length, 0);
+  });
 });
