@@ -170,6 +170,23 @@ describe('wiki.service integration (real PostgreSQL)', () => {
     const detailAfterRollback = await getWikiPageById(ownerId, workspaceId, created.id);
     assert.equal(detailAfterRollback.outgoingLinks.length, 3);
 
+    // Concurrent OCC updates with the same version: exactly 1 succeeds, 1 fails with 409
+    const concurrentResults = await Promise.allSettled([
+      updateWikiPage(ownerId, workspaceId, created.id, {
+        version: 3,
+        title: 'Concurrent Winner A',
+      }),
+      updateWikiPage(ownerId, workspaceId, created.id, {
+        version: 3,
+        title: 'Concurrent Winner B',
+      }),
+    ]);
+    const fulfilled = concurrentResults.filter((r) => r.status === 'fulfilled');
+    const rejected = concurrentResults.filter((r) => r.status === 'rejected');
+    assert.equal(fulfilled.length, 1);
+    assert.equal(rejected.length, 1);
+    assert.equal((rejected[0] as PromiseRejectedResult).reason?.status, 409);
+
     // Member B (only in Board B, not Board A) MUST NOT see Board A page in tree, graph, page detail, or versions
     const memberBTree = await getWikiTree(memberBId, workspaceId, { includeTrash: false });
     assert.equal(

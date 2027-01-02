@@ -109,10 +109,26 @@ const wikiPageSummarySelect = {
   updatedAt: true,
 } as const;
 
-function isUniqueConstraintError(error: unknown): boolean {
+function isSlugUniqueConstraintError(error: unknown): boolean {
+  if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') {
+    return false;
+  }
+  const target = error.meta?.target;
+  const targetStr = Array.isArray(target) ? target.join(',') : String(target ?? '');
   return (
-    error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002'
+    targetStr.includes('slug') ||
+    targetStr.includes('WikiPage_workspaceId_slug') ||
+    targetStr.includes('WikiPage_workspaceId_boardId_slug')
   );
+}
+
+function isVersionUniqueConstraintError(error: unknown): boolean {
+  if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') {
+    return false;
+  }
+  const target = error.meta?.target;
+  const targetStr = Array.isArray(target) ? target.join(',') : String(target ?? '');
+  return targetStr.includes('version') || targetStr.includes('WikiPageVersion_pageId_version');
 }
 
 async function requireWritableWorkspace(userId: string, workspaceId: string) {
@@ -437,7 +453,7 @@ export async function createWikiPage(
       return created;
     });
   } catch (error) {
-    if (isUniqueConstraintError(error)) {
+    if (isSlugUniqueConstraintError(error)) {
       throw new AppError(
         409,
         ERROR_CODE.conflict,
@@ -626,8 +642,13 @@ export async function updateWikiPage(
         input.contentMarkdown !== undefined ? input.contentMarkdown : existing.contentMarkdown;
       const contentChanged = nextContent !== existing.contentMarkdown;
 
-      const updated = await tx.wikiPage.update({
-        where: { id: pageId },
+      const updateResult = await tx.wikiPage.updateMany({
+        where: {
+          id: pageId,
+          workspaceId,
+          deletedAt: null,
+          version: input.version,
+        },
         data: {
           title: nextTitle,
           slug: nextSlug,
@@ -642,6 +663,15 @@ export async function updateWikiPage(
           updatedBy: userId,
         },
       });
+      if (updateResult.count === 0) {
+        throw new AppError(
+          409,
+          ERROR_CODE.conflict,
+          'Wiki page was updated by another session. Please refresh and try again.',
+        );
+      }
+
+      const updated = await tx.wikiPage.findUniqueOrThrow({ where: { id: pageId } });
 
       await tx.wikiPageVersion.create({
         data: {
@@ -665,7 +695,14 @@ export async function updateWikiPage(
       return updated;
     });
   } catch (error) {
-    if (isUniqueConstraintError(error)) {
+    if (isVersionUniqueConstraintError(error)) {
+      throw new AppError(
+        409,
+        ERROR_CODE.conflict,
+        'Wiki page was updated by another session. Please refresh and try again.',
+      );
+    }
+    if (isSlugUniqueConstraintError(error)) {
       throw new AppError(
         409,
         ERROR_CODE.conflict,
@@ -728,7 +765,7 @@ export async function restoreWikiPage(userId: string, workspaceId: string, pageI
       return restored;
     });
   } catch (error) {
-    if (isUniqueConstraintError(error)) {
+    if (isSlugUniqueConstraintError(error)) {
       throw new AppError(
         409,
         ERROR_CODE.conflict,
@@ -769,62 +806,88 @@ export async function rollbackWikiPage(
   const access = await requireWritableWorkspace(userId, workspaceId);
   const ctx = await loadUserWikiContext(userId, workspaceId, access.role);
 
-  return prisma.$transaction(async (tx) => {
-    const existing = await tx.wikiPage.findFirst({
-      where: { id: pageId, workspaceId, deletedAt: null },
-    });
-    if (!existing) throw accessErrors.notFound('Wiki page');
-    if (!canWriteWikiPage(existing, ctx)) throw accessErrors.forbidden();
+  try {
+    return await prisma.$transaction(async (tx) => {
+      const existing = await tx.wikiPage.findFirst({
+        where: { id: pageId, workspaceId, deletedAt: null },
+      });
+      if (!existing) throw accessErrors.notFound('Wiki page');
+      if (!canWriteWikiPage(existing, ctx)) throw accessErrors.forbidden();
 
-    if (input.version !== undefined && existing.version !== input.version) {
+      const expectedVersion = input.version ?? existing.version;
+      if (existing.version !== expectedVersion) {
+        throw new AppError(
+          409,
+          ERROR_CODE.conflict,
+          'Wiki page was updated by another session. Please refresh and try again.',
+        );
+      }
+
+      const targetSnapshot = await tx.wikiPageVersion.findUnique({
+        where: {
+          pageId_version: {
+            pageId,
+            version: input.targetVersion,
+          },
+        },
+      });
+      if (!targetSnapshot) throw accessErrors.notFound('Wiki page version');
+
+      const nextVersion = existing.version + 1;
+
+      const updateResult = await tx.wikiPage.updateMany({
+        where: {
+          id: pageId,
+          workspaceId,
+          deletedAt: null,
+          version: expectedVersion,
+        },
+        data: {
+          title: targetSnapshot.title,
+          contentMarkdown: targetSnapshot.contentMarkdown,
+          version: nextVersion,
+          updatedBy: userId,
+        },
+      });
+      if (updateResult.count === 0) {
+        throw new AppError(
+          409,
+          ERROR_CODE.conflict,
+          'Wiki page was updated by another session. Please refresh and try again.',
+        );
+      }
+
+      const updated = await tx.wikiPage.findUniqueOrThrow({ where: { id: pageId } });
+
+      await tx.wikiPageVersion.create({
+        data: {
+          pageId: updated.id,
+          version: nextVersion,
+          title: updated.title,
+          contentMarkdown: updated.contentMarkdown,
+          editedBy: userId,
+        },
+      });
+
+      await syncWikiLinksInTx(tx, {
+        sourcePageId: updated.id,
+        workspaceId,
+        boardId: updated.boardId,
+        contentMarkdown: updated.contentMarkdown,
+      });
+
+      return updated;
+    });
+  } catch (error) {
+    if (isVersionUniqueConstraintError(error)) {
       throw new AppError(
         409,
         ERROR_CODE.conflict,
         'Wiki page was updated by another session. Please refresh and try again.',
       );
     }
-
-    const targetSnapshot = await tx.wikiPageVersion.findUnique({
-      where: {
-        pageId_version: {
-          pageId,
-          version: input.targetVersion,
-        },
-      },
-    });
-    if (!targetSnapshot) throw accessErrors.notFound('Wiki page version');
-
-    const nextVersion = existing.version + 1;
-
-    const updated = await tx.wikiPage.update({
-      where: { id: pageId },
-      data: {
-        title: targetSnapshot.title,
-        contentMarkdown: targetSnapshot.contentMarkdown,
-        version: nextVersion,
-        updatedBy: userId,
-      },
-    });
-
-    await tx.wikiPageVersion.create({
-      data: {
-        pageId: updated.id,
-        version: nextVersion,
-        title: updated.title,
-        contentMarkdown: updated.contentMarkdown,
-        editedBy: userId,
-      },
-    });
-
-    await syncWikiLinksInTx(tx, {
-      sourcePageId: updated.id,
-      workspaceId,
-      boardId: updated.boardId,
-      contentMarkdown: updated.contentMarkdown,
-    });
-
-    return updated;
-  });
+    throw error;
+  }
 }
 
 export type WikiGraphNode = {
