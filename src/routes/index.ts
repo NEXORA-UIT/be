@@ -15,6 +15,7 @@ import { cardChildResourcesRouter } from '../modules/cards/child-resources/route
 import { notificationsRouter } from '../modules/notifications/routes/index.js';
 import { quickNotesRouter } from '../modules/quick-notes/routes/index.js';
 import { wikiRouter } from '../modules/wiki/routes/index.js';
+import { jobsRouter } from '../modules/jobs/routes/index.js';
 
 export const apiRouter = Router();
 
@@ -33,5 +34,6 @@ apiRouter.use('/', notificationsRouter);
 apiRouter.use('/', quickNotesRouter);
 apiRouter.use('/', knowledgeBaseRouter);
 apiRouter.use('/', wikiRouter);
+apiRouter.use('/', jobsRouter);
 apiRouter.use('/', aiRouter);
 apiRouter.use('/system-admin', systemAdminRouter);

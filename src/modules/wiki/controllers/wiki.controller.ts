@@ -28,6 +28,12 @@ import {
   requestManualWikiReindex,
   requestWikiStaleCheck,
 } from '../services/wiki-async.service.js';
+import { queryWikiRagWithScope } from '../services/wiki-rag.service.js';
+import {
+  decideWikiProposal,
+  listWikiPageProposals,
+  requestAutoWikiUpdate,
+} from '../services/wiki-hitl.service.js';
 
 function getAuthUserId(request: Request): string {
   const userId = request.auth?.userId;
@@ -180,4 +186,68 @@ export async function triggerWikiStaleCheckController(request: Request, response
       : null;
   const data = await requestWikiStaleCheck(userId, wsId, boardId);
   response.status(202).json({ success: true, data });
+}
+
+export async function queryWikiRagController(request: Request, response: Response) {
+  const userId = getAuthUserId(request);
+  const wsId = parseUuidParam(request.params.wsId, 'wsId');
+  const body = (request.body ?? {}) as {
+    question?: unknown;
+    pageId?: unknown;
+    boardId?: unknown;
+    topK?: unknown;
+  };
+  const question = typeof body.question === 'string' ? body.question.trim() : '';
+  if (!question || question.length > 4000) {
+    throw new AppError(400, ERROR_CODE.validation, 'Question must be between 1 and 4000 characters');
+  }
+  const pageId =
+    typeof body.pageId === 'string' && body.pageId.trim()
+      ? parseUuidParam(body.pageId, 'pageId')
+      : undefined;
+  const boardId =
+    typeof body.boardId === 'string' && body.boardId.trim()
+      ? parseUuidParam(body.boardId, 'boardId')
+      : undefined;
+  const topK =
+    typeof body.topK === 'number' && Number.isInteger(body.topK) && body.topK >= 1 && body.topK <= 20
+      ? body.topK
+      : undefined;
+
+  const data = await queryWikiRagWithScope(userId, wsId, { question, pageId, boardId, topK });
+  response.status(200).json({ success: true, data });
+}
+
+export async function requestAutoWikiUpdateController(request: Request, response: Response) {
+  const userId = getAuthUserId(request);
+  const wsId = parseUuidParam(request.params.wsId, 'wsId');
+  const pageId = parseUuidParam(request.params.pageId, 'pageId');
+  const data = await requestAutoWikiUpdate(userId, wsId, pageId);
+  response.status(202).json({ success: true, data });
+}
+
+export async function listWikiPageProposalsController(request: Request, response: Response) {
+  const userId = getAuthUserId(request);
+  const wsId = parseUuidParam(request.params.wsId, 'wsId');
+  const pageId = parseUuidParam(request.params.pageId, 'pageId');
+  const data = await listWikiPageProposals(userId, wsId, pageId);
+  response.status(200).json({ success: true, data });
+}
+
+export async function decideWikiProposalController(request: Request, response: Response) {
+  const userId = getAuthUserId(request);
+  const wsId = parseUuidParam(request.params.wsId, 'wsId');
+  const proposalId = parseUuidParam(request.params.proposalId, 'proposalId');
+  const body = (request.body ?? {}) as {
+    decision?: unknown;
+    editedPayload?: { title?: string; proposedContentMarkdown?: string };
+  };
+  if (body.decision !== 'APPROVE' && body.decision !== 'REJECT') {
+    throw new AppError(400, ERROR_CODE.validation, 'decision must be APPROVE or REJECT');
+  }
+  const data = await decideWikiProposal(userId, wsId, proposalId, {
+    decision: body.decision,
+    editedPayload: body.editedPayload,
+  });
+  response.status(200).json({ success: true, data });
 }

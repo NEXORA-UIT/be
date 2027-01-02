@@ -3,15 +3,19 @@ import { requireAuth } from '../../auth/middlewares/require-auth.middleware.js';
 import {
   convertDocumentToWikiPageController,
   createWikiPageController,
+  decideWikiProposalController,
   deleteWikiPageController,
   dismissWikiPageStaleController,
   getWikiGraphController,
   getWikiJobController,
   getWikiPageController,
   getWikiTreeController,
+  listWikiPageProposalsController,
   listWikiPageVersionsController,
   listWikiTrashController,
+  queryWikiRagController,
   reindexWikiPageController,
+  requestAutoWikiUpdateController,
   restoreWikiPageController,
   rollbackWikiPageController,
   seedWikiStructureController,
@@ -62,3 +66,19 @@ wikiRouter.post(
 );
 wikiRouter.get('/workspaces/:wsId/wiki/jobs/:jobId', requireAuth, getWikiJobController);
 wikiRouter.post('/workspaces/:wsId/wiki/stale-check', requireAuth, triggerWikiStaleCheckController);
+wikiRouter.post('/workspaces/:wsId/wiki/rag/query', requireAuth, queryWikiRagController);
+wikiRouter.post(
+  '/workspaces/:wsId/wiki/pages/:pageId/ai-update',
+  requireAuth,
+  requestAutoWikiUpdateController,
+);
+wikiRouter.get(
+  '/workspaces/:wsId/wiki/pages/:pageId/proposals',
+  requireAuth,
+  listWikiPageProposalsController,
+);
+wikiRouter.post(
+  '/workspaces/:wsId/wiki/proposals/:proposalId/decide',
+  requireAuth,
+  decideWikiProposalController,
+);

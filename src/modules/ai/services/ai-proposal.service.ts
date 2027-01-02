@@ -159,6 +159,16 @@ const archiveCardPayloadSchema = z.object({
   expectedUpdatedAt: z.string().datetime({ offset: true }).optional(),
 });
 
+const updateWikiPagePayloadSchema = z.object({
+  pageId: uuid,
+  workspaceId: uuid,
+  baseVersion: z.number().int().positive(),
+  title: z.string().trim().min(1).max(200).optional(),
+  proposedContentMarkdown: z.string().max(250_000),
+  previousContentMarkdown: z.string().max(250_000).optional(),
+  diffSummary: z.string().max(10_000).optional(),
+});
+
 export const decideProposalSchema = z.object({
   decision: z.enum(['APPROVE', 'REJECT']),
   editedPayload: z.record(z.string(), z.unknown()).optional(),
@@ -180,6 +190,7 @@ function parseActionPayload(actionType: AiActionType, raw: unknown) {
     [AiActionType.ADD_CARD_COMMENT]: addCardCommentPayloadSchema,
     [AiActionType.CREATE_QUICK_NOTE]: createQuickNotePayloadSchema,
     [AiActionType.ARCHIVE_CARD]: archiveCardPayloadSchema,
+    [AiActionType.UPDATE_WIKI_PAGE]: updateWikiPagePayloadSchema,
   };
   const result = schemas[actionType].safeParse(raw);
   if (!result.success) {
@@ -1192,6 +1203,55 @@ export async function decideProposal(
         });
         logCardId = card.id;
         executionResult = { card: archivedCard };
+        break;
+      }
+      case AiActionType.UPDATE_WIKI_PAGE: {
+        const p = validated as z.infer<typeof updateWikiPagePayloadSchema>;
+        const targetPage = await tx.wikiPage.findFirst({
+          where: { id: p.pageId, workspaceId: p.workspaceId, deletedAt: null },
+        });
+        if (!targetPage) throw accessErrors.notFound('Wiki page');
+        const nextVersion = p.baseVersion + 1;
+        const updateRes = await tx.wikiPage.updateMany({
+          where: {
+            id: p.pageId,
+            workspaceId: p.workspaceId,
+            deletedAt: null,
+            version: p.baseVersion,
+          },
+          data: {
+            title: p.title ?? targetPage.title,
+            contentMarkdown: p.proposedContentMarkdown,
+            version: nextVersion,
+            indexStatus: 'QUEUED',
+            indexError: null,
+            isPotentiallyStale: false,
+            staleReason: null,
+            updatedBy: userId,
+          },
+        });
+        if (updateRes.count === 0) {
+          throw new AppError(
+            409,
+            'CONFLICT',
+            'Wiki page was updated by another session. Please refresh and try again.',
+          );
+        }
+        const updatedPage = await tx.wikiPage.findUniqueOrThrow({ where: { id: p.pageId } });
+        await tx.wikiPageVersion.create({
+          data: {
+            pageId: updatedPage.id,
+            version: nextVersion,
+            title: updatedPage.title,
+            contentMarkdown: updatedPage.contentMarkdown,
+            editedBy: userId,
+          },
+        });
+        executionResult = {
+          pageId: updatedPage.id,
+          version: updatedPage.version,
+          title: updatedPage.title,
+        };
         break;
       }
     }
