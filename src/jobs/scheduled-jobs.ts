@@ -1,4 +1,8 @@
 import { DOCUMENT_PROCESSING_TTL_MS } from '../modules/knowledge-base/services/knowledge-base.service.js';
+import {
+  sweepStaleAsyncJobs,
+  sweepStaleWikiIndexing,
+} from '../modules/wiki/services/wiki-async.service.js';
 import { AiProposalStatus, DocumentStatus } from '@prisma/client';
 import { prisma } from '../infrastructure/database/prisma.js';
 import { retryPendingObjectCleanups } from '../modules/collaboration/services/collaboration.service.js';
@@ -157,6 +161,22 @@ export async function runScheduledJobs() {
   } catch (error) {
     console.error('Stale document sweep could not run:', error);
     results.staleDocumentsSweep = { error: 'EXECUTION_FAILED' };
+    failed = true;
+  }
+
+  try {
+    results.staleWikiIndexingSweep = await sweepStaleWikiIndexing();
+  } catch (error) {
+    console.error('Stale wiki indexing sweep could not run:', error);
+    results.staleWikiIndexingSweep = { error: 'EXECUTION_FAILED' };
+    failed = true;
+  }
+
+  try {
+    results.staleAsyncJobsSweep = await sweepStaleAsyncJobs();
+  } catch (error) {
+    console.error('Stale async jobs sweep could not run:', error);
+    results.staleAsyncJobsSweep = { error: 'EXECUTION_FAILED' };
     failed = true;
   }
 

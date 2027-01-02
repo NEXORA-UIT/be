@@ -10,6 +10,7 @@ import {
   WorkspaceRole,
 } from '@prisma/client';
 import { prisma } from '../src/infrastructure/database/prisma.js';
+import { closeQueues } from '../src/infrastructure/queue/queue.client.js';
 import {
   createWikiPage,
   getWikiGraph,
@@ -101,6 +102,7 @@ describe('wiki.service integration (real PostgreSQL)', () => {
   });
 
   after(async () => {
+    await closeQueues();
     if (workspaceId) {
       await prisma.workspace.delete({ where: { id: workspaceId } });
     }

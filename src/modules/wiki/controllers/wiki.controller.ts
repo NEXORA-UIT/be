@@ -21,6 +21,13 @@ import {
   softDeleteWikiPage,
   updateWikiPage,
 } from '../services/wiki.service.js';
+import {
+  dismissWikiPageStale,
+  getAsyncJobRunById,
+  requestConvertDocumentToWikiPage,
+  requestManualWikiReindex,
+  requestWikiStaleCheck,
+} from '../services/wiki-async.service.js';
 
 function getAuthUserId(request: Request): string {
   const userId = request.auth?.userId;
@@ -129,4 +136,48 @@ export async function seedWikiStructureController(request: Request, response: Re
   const wsId = parseUuidParam(request.params.wsId, 'wsId');
   const data = await seedWikiStructure(userId, wsId);
   response.status(200).json({ success: true, data });
+}
+
+export async function reindexWikiPageController(request: Request, response: Response) {
+  const userId = getAuthUserId(request);
+  const wsId = parseUuidParam(request.params.wsId, 'wsId');
+  const pageId = parseUuidParam(request.params.pageId, 'pageId');
+  const data = await requestManualWikiReindex(userId, wsId, pageId);
+  response.status(202).json({ success: true, data });
+}
+
+export async function convertDocumentToWikiPageController(request: Request, response: Response) {
+  const userId = getAuthUserId(request);
+  const wsId = parseUuidParam(request.params.wsId, 'wsId');
+  const docId = parseUuidParam(request.params.docId, 'docId');
+  const data = await requestConvertDocumentToWikiPage(userId, wsId, docId);
+  response.status(202).json({ success: true, data });
+}
+
+export async function getWikiJobController(request: Request, response: Response) {
+  const userId = getAuthUserId(request);
+  const wsId = parseUuidParam(request.params.wsId, 'wsId');
+  const jobId = parseUuidParam(request.params.jobId, 'jobId');
+  const data = await getAsyncJobRunById(userId, wsId, jobId);
+  response.status(200).json({ success: true, data });
+}
+
+export async function dismissWikiPageStaleController(request: Request, response: Response) {
+  const userId = getAuthUserId(request);
+  const wsId = parseUuidParam(request.params.wsId, 'wsId');
+  const pageId = parseUuidParam(request.params.pageId, 'pageId');
+  const data = await dismissWikiPageStale(userId, wsId, pageId);
+  response.status(200).json({ success: true, data });
+}
+
+export async function triggerWikiStaleCheckController(request: Request, response: Response) {
+  const userId = getAuthUserId(request);
+  const wsId = parseUuidParam(request.params.wsId, 'wsId');
+  const boardIdRaw = (request.body as { boardId?: unknown } | undefined)?.boardId;
+  const boardId =
+    typeof boardIdRaw === 'string' && boardIdRaw.trim()
+      ? parseUuidParam(boardIdRaw, 'boardId')
+      : null;
+  const data = await requestWikiStaleCheck(userId, wsId, boardId);
+  response.status(202).json({ success: true, data });
 }

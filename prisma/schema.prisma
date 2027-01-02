@@ -140,6 +140,7 @@ model User {
   wikiPagesCreated             WikiPage[]            @relation("WikiPageCreator")
   wikiPagesUpdated             WikiPage[]            @relation("WikiPageUpdater")
   wikiPageVersions             WikiPageVersion[]     @relation("WikiPageVersionEditor")
+  asyncJobRuns                 AsyncJobRun[]
 }
 
 model RefreshToken {
@@ -186,6 +187,7 @@ model Workspace {
   auditLogs      WorkspaceAuditLog[]
   llmConfig      WorkspaceLlmConfig?
   wikiPages      WikiPage[]
+  asyncJobRuns   AsyncJobRun[]
 }
 
 model WorkspaceMembership {
@@ -270,6 +272,7 @@ model Board {
   aiConversations    AiConversation[]
   aiProposals        AiProposal[]
   wikiPages          WikiPage[]
+  asyncJobRuns       AsyncJobRun[]
 
   @@index([workspaceId])
 }
@@ -794,6 +797,8 @@ model WikiPage {
   lastIndexedAt          DateTime?         @db.Timestamptz(3)
   indexError             String?           @db.Text
   chunkCount             Int               @default(0)
+  isPotentiallyStale     Boolean           @default(false)
+  staleReason            String?           @db.Text
   version                Int               @default(1)
   createdBy              String            @db.Uuid
   updatedBy              String            @db.Uuid
@@ -845,4 +850,35 @@ model WikiLink {
   @@index([sourcePageId])
   @@index([targetPageId])
   @@index([targetCardId])
+}
+
+enum AsyncJobStatus {
+  QUEUED
+  RUNNING
+  COMPLETED
+  FAILED
+}
+
+model AsyncJobRun {
+  id          String         @id @default(uuid()) @db.Uuid
+  workspaceId String         @db.Uuid
+  boardId     String?        @db.Uuid
+  type        String
+  status      AsyncJobStatus @default(QUEUED)
+  progress    Int            @default(0)
+  targetId    String?        @db.Uuid
+  resultJson  Json?          @db.JsonB
+  error       String?        @db.Text
+  createdBy   String         @db.Uuid
+  startedAt   DateTime?      @db.Timestamptz(3)
+  completedAt DateTime?      @db.Timestamptz(3)
+  createdAt   DateTime       @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime       @updatedAt @db.Timestamptz(3)
+  workspace   Workspace      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  board       Board?         @relation(fields: [boardId], references: [id], onDelete: Cascade)
+  creator     User           @relation(fields: [createdBy], references: [id], onDelete: Restrict)
+
+  @@index([workspaceId, status, createdAt])
+  @@index([boardId, status])
+  @@index([type, targetId])
 }
