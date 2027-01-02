@@ -101,6 +101,7 @@ enum AiActionType {
   ADD_CARD_COMMENT
   CREATE_QUICK_NOTE
   ARCHIVE_CARD
+  UPDATE_WIKI_PAGE
 }
 
 model User {
@@ -188,6 +189,7 @@ model Workspace {
   llmConfig      WorkspaceLlmConfig?
   wikiPages      WikiPage[]
   asyncJobRuns   AsyncJobRun[]
+  aiProposals    AiProposal[]
 }
 
 model WorkspaceMembership {
@@ -649,7 +651,8 @@ model AiMessage {
 
 model AiProposal {
   id                  String           @id @default(uuid()) @db.Uuid
-  boardId             String           @db.Uuid
+  workspaceId         String?          @db.Uuid
+  boardId             String?          @db.Uuid
   conversationId      String?          @db.Uuid
   messageId           String?          @db.Uuid
   requestedBy         String           @db.Uuid
@@ -668,12 +671,14 @@ model AiProposal {
   decidedAt           DateTime?        @db.Timestamptz(3)
   createdAt           DateTime         @default(now()) @db.Timestamptz(3)
   updatedAt           DateTime         @updatedAt @db.Timestamptz(3)
-  board               Board            @relation(fields: [boardId], references: [id], onDelete: Cascade)
+  workspace           Workspace?       @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  board               Board?           @relation(fields: [boardId], references: [id], onDelete: Cascade)
   conversation        AiConversation?  @relation(fields: [conversationId], references: [id], onDelete: SetNull)
   message             AiMessage?       @relation(fields: [messageId], references: [id], onDelete: SetNull)
   requester           User             @relation("AiProposalRequester", fields: [requestedBy], references: [id], onDelete: Restrict)
   decider             User?            @relation("AiProposalDecider", fields: [decidedBy], references: [id], onDelete: SetNull)
 
+  @@index([workspaceId, status, createdAt])
   @@index([boardId, status, createdAt])
   @@index([conversationId])
   @@index([messageId])
@@ -857,6 +862,7 @@ enum AsyncJobStatus {
   RUNNING
   COMPLETED
   FAILED
+  CANCELLED
 }
 
 model AsyncJobRun {

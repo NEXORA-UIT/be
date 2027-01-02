@@ -1,4 +1,5 @@
 import type { Request, Response } from 'express';
+import { z } from 'zod';
 import { AppError } from '../../../shared/errors/app.error.js';
 import { ERROR_CODE } from '../../../shared/errors/error-code.js';
 import {
@@ -28,6 +29,12 @@ import {
   requestManualWikiReindex,
   requestWikiStaleCheck,
 } from '../services/wiki-async.service.js';
+import { queryWikiRagWithScope } from '../services/wiki-rag.service.js';
+import {
+  decideWikiProposal,
+  listWikiPageProposals,
+  requestAutoWikiUpdate,
+} from '../services/wiki-hitl.service.js';
 
 function getAuthUserId(request: Request): string {
   const userId = request.auth?.userId;
@@ -180,4 +187,57 @@ export async function triggerWikiStaleCheckController(request: Request, response
       : null;
   const data = await requestWikiStaleCheck(userId, wsId, boardId);
   response.status(202).json({ success: true, data });
+}
+
+export async function queryWikiRagController(request: Request, response: Response) {
+  const userId = getAuthUserId(request);
+  const wsId = parseUuidParam(request.params.wsId, 'wsId');
+  const bodySchema = z.strictObject({
+    question: z.string().trim().min(1).max(4000),
+    pageId: z.string().uuid().optional(),
+    boardId: z.string().uuid().optional(),
+    topK: z.number().int().min(1).max(20).optional(),
+  });
+  const parsed = bodySchema.safeParse(request.body ?? {});
+  if (!parsed.success) throw new AppError(400, ERROR_CODE.validation, 'Invalid Wiki RAG query');
+  const body = parsed.data;
+  const data = await queryWikiRagWithScope(userId, wsId, body);
+  response.status(200).json({ success: true, data });
+}
+
+export async function requestAutoWikiUpdateController(request: Request, response: Response) {
+  const userId = getAuthUserId(request);
+  const wsId = parseUuidParam(request.params.wsId, 'wsId');
+  const pageId = parseUuidParam(request.params.pageId, 'pageId');
+  const data = await requestAutoWikiUpdate(userId, wsId, pageId);
+  response.status(202).json({ success: true, data });
+}
+
+export async function listWikiPageProposalsController(request: Request, response: Response) {
+  const userId = getAuthUserId(request);
+  const wsId = parseUuidParam(request.params.wsId, 'wsId');
+  const pageId = parseUuidParam(request.params.pageId, 'pageId');
+  const data = await listWikiPageProposals(userId, wsId, pageId);
+  response.status(200).json({ success: true, data });
+}
+
+export async function decideWikiProposalController(request: Request, response: Response) {
+  const userId = getAuthUserId(request);
+  const wsId = parseUuidParam(request.params.wsId, 'wsId');
+  const proposalId = parseUuidParam(request.params.proposalId, 'proposalId');
+  const bodySchema = z.strictObject({
+    decision: z.enum(['APPROVE', 'REJECT']),
+    editedPayload: z.strictObject({
+      title: z.string().trim().min(1).max(200).optional(),
+      proposedContentMarkdown: z.string().max(250_000).optional(),
+    }).optional(),
+  });
+  const parsed = bodySchema.safeParse(request.body ?? {});
+  if (!parsed.success) throw new AppError(400, ERROR_CODE.validation, parsed.error.issues[0]?.message ?? 'Invalid proposal decision');
+  const body = parsed.data;
+  const data = await decideWikiProposal(userId, wsId, proposalId, {
+    decision: body.decision,
+    editedPayload: body.editedPayload,
+  });
+  response.status(200).json({ success: true, data });
 }

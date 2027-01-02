@@ -98,7 +98,7 @@ export type WikiReindexJobData = {
   pageId: string;
   workspaceId: string;
   boardId: string | null;
-  version: number;
+  version?: number;
 };
 
 export type WikiConvertJobData = {
@@ -127,7 +127,9 @@ export async function enqueueWikiReindex(
   options?: { delayMs?: number },
 ) {
   const queue = getWikiReindexQueue();
-  const jobId = `wiki-reindex-${data.pageId}-${data.version}`;
+  const jobId = data.version === undefined
+    ? `wiki-reindex-${data.pageId}`
+    : `wiki-reindex-${data.pageId}-${data.version}`;
   const delay = options?.delayMs ?? WIKI_REINDEX_DEBOUNCE_MS;
 
   const existing = await queue.getJob(jobId);

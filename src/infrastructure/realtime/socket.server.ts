@@ -406,26 +406,44 @@ export async function attachSocketServer(httpServer: HttpServer) {
     },
     emitAiJobUpdated: (data) => {
       const room = data.boardId ? BOARD_ROOM(data.boardId) : WORKSPACE_ROOM(data.workspaceId);
-      const isWikiPageTarget = Boolean(data.targetId) && data.type !== 'WIKI_CONVERT';
-      if (isWikiPageTarget && data.targetId) {
-        void authorizedWikiPageRoomSocketIds(io, room, data.workspaceId, data.targetId).then(
-          (recipients) => {
-            const targets = data.createdBy
-              ? [USER_ROOM(data.createdBy), ...recipients]
-              : recipients;
-            if (targets.length > 0) io.to(targets).emit('ai:job:updated', data);
-          },
-        );
-      } else {
-        void authorizedRoomSocketIds(io, room, async (userId) => {
-          if (data.createdBy && userId === data.createdBy) return;
-          const access = await requireWorkspaceAccess(userId, data.workspaceId);
-          if (access.role !== 'OWNER') throw socketError('JOB_FORBIDDEN');
-        }).then((recipients) => {
-          const targets = data.createdBy ? [USER_ROOM(data.createdBy), ...recipients] : recipients;
-          if (targets.length > 0) io.to(targets).emit('ai:job:updated', data);
-        });
-      }
+      void (async () => {
+        const creatorRecipients = data.createdBy
+          ? await authorizedRoomSocketIds(io, USER_ROOM(data.createdBy), async (userId) => {
+              await requireWorkspaceAccess(userId, data.workspaceId);
+            })
+          : [];
+        let roomRecipients: string[] = [];
+        if (data.targetId) {
+          const page = await prisma.wikiPage.findFirst({
+            where: { id: data.targetId, workspaceId: data.workspaceId, deletedAt: null },
+            select: { id: true },
+          });
+          if (page) {
+            roomRecipients = await authorizedWikiPageRoomSocketIds(
+              io,
+              room,
+              data.workspaceId,
+              data.targetId,
+            );
+          } else if (data.boardId) {
+            roomRecipients = await authorizedRoomSocketIds(io, room, (userId) =>
+              requireBoardAccess(userId, data.boardId!),
+            );
+          } else {
+            roomRecipients = await authorizedRoomSocketIds(io, room, async (userId) => {
+              const access = await requireWorkspaceAccess(userId, data.workspaceId);
+              if (access.role !== 'OWNER') throw socketError('JOB_FORBIDDEN');
+            });
+          }
+        } else {
+          roomRecipients = await authorizedRoomSocketIds(io, room, async (userId) => {
+            const access = await requireWorkspaceAccess(userId, data.workspaceId);
+            if (access.role !== 'OWNER') throw socketError('JOB_FORBIDDEN');
+          });
+        }
+        const recipients = Array.from(new Set([...creatorRecipients, ...roomRecipients]));
+        if (recipients.length > 0) io.to(recipients).emit('ai:job:updated', data);
+      })();
     },
     disconnectSession: async (refreshTokenId) => {
       await io.in(SESSION_ROOM(refreshTokenId)).disconnectSockets(true);

@@ -17,6 +17,7 @@ import {
   processWikiReindexJob,
   processWikiStaleCheckJob,
 } from '../modules/wiki/services/wiki-async.service.js';
+import { processAutoWikiDiffJob } from '../modules/wiki/services/wiki-hitl.service.js';
 import { runScheduledJobs } from './scheduled-jobs.js';
 
 const WORKER_CONCURRENCY = 5;
@@ -70,7 +71,20 @@ export async function startWorkers() {
 
   const aiBackgroundJobsWorker = new Worker(
     AI_BACKGROUND_JOBS_QUEUE_NAME,
-    async (job) => processAiBackgroundJob(job.data),
+    async (job) => {
+      if (job.data?.type === 'AUTO_WIKI_DIFF' && job.data?.payload?.pageId) {
+        if (typeof job.data?.payload?.requestedBy !== 'string' || !job.data.payload.requestedBy) {
+          throw new Error('AUTO_WIKI_DIFF job is missing requestedBy');
+        }
+        return processAutoWikiDiffJob({
+          jobRunId: job.data.jobRunId,
+          workspaceId: job.data.workspaceId,
+          pageId: String(job.data.payload.pageId),
+          requestedBy: job.data.payload.requestedBy,
+        });
+      }
+      return processAiBackgroundJob(job.data);
+    },
     { connection: bullConnection, concurrency: 2 },
   );
 

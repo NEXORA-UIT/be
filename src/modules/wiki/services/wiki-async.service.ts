@@ -120,24 +120,24 @@ function notifyWikiIndex(page: {
 function notifyAsyncJob(job: {
   id: string;
   workspaceId: string;
+  createdBy: string;
   boardId: string | null;
   type: string;
   status: AsyncJobStatus;
   progress: number;
   targetId: string | null;
-  createdBy?: string;
   resultJson: unknown;
   error: string | null;
 }) {
   emitAiJobUpdated({
     jobId: job.id,
     workspaceId: job.workspaceId,
+    createdBy: job.createdBy,
     boardId: job.boardId,
     type: job.type,
     status: job.status,
     progress: job.progress,
     targetId: job.targetId,
-    createdBy: job.createdBy,
     resultJson: job.resultJson,
     error: job.error,
   });
@@ -242,8 +242,8 @@ export async function processWikiReindexJob(
 }
 
 export async function processWikiConvertJob(data: WikiConvertJobData) {
-  const runningJob = await prisma.asyncJobRun.update({
-    where: { id: data.jobRunId },
+  const claimed = await prisma.asyncJobRun.updateMany({
+    where: { id: data.jobRunId, status: { in: [AsyncJobStatus.QUEUED, AsyncJobStatus.RUNNING] } },
     data: {
       status: AsyncJobStatus.RUNNING,
       progress: 15,
@@ -251,6 +251,8 @@ export async function processWikiConvertJob(data: WikiConvertJobData) {
       error: null,
     },
   });
+  if (!claimed.count) return { skipped: true, reason: 'JOB_CANCELLED_OR_TERMINAL' };
+  const runningJob = await prisma.asyncJobRun.findUniqueOrThrow({ where: { id: data.jobRunId } });
   notifyAsyncJob(runningJob);
 
   try {
@@ -340,44 +342,52 @@ export async function processWikiConvertJob(data: WikiConvertJobData) {
         contentMarkdown: page.contentMarkdown,
       });
 
-      return page;
-    });
-
-    const completedJob = await prisma.asyncJobRun.update({
-      where: { id: data.jobRunId },
-      data: {
-        status: AsyncJobStatus.COMPLETED,
-        progress: 100,
-        resultJson: {
-          pageId: createdPage.id,
-          slug: createdPage.slug,
-          title: createdPage.title,
+      const completedCount = await tx.asyncJobRun.updateMany({
+        where: { id: data.jobRunId, status: AsyncJobStatus.RUNNING },
+        data: {
+          status: AsyncJobStatus.COMPLETED,
+          progress: 100,
+          resultJson: { pageId: page.id, slug: page.slug, title: page.title },
+          completedAt: new Date(),
+          error: null,
         },
-        completedAt: new Date(),
-        error: null,
-      },
+      });
+      if (!completedCount.count) {
+        return { cancelled: true as const };
+      }
+      const completed = await tx.asyncJobRun.findUniqueOrThrow({ where: { id: data.jobRunId } });
+
+      return { cancelled: false as const, page, completedJob: completed };
     });
-    notifyAsyncJob(completedJob);
+    if (createdPage.cancelled) {
+      return { skipped: true, reason: 'JOB_CANCELLED' };
+    }
+    notifyAsyncJob(createdPage.completedJob);
 
     safeEnqueueWikiReindex({
-      pageId: createdPage.id,
-      workspaceId: createdPage.workspaceId,
-      boardId: createdPage.boardId,
-      version: createdPage.version,
+      pageId: createdPage.page.id,
+      workspaceId: createdPage.page.workspaceId,
+      boardId: createdPage.page.boardId,
+      version: createdPage.page.version,
     });
 
-    return { pageId: createdPage.id, slug: createdPage.slug, title: createdPage.title };
+    return {
+      pageId: createdPage.page.id,
+      slug: createdPage.page.slug,
+      title: createdPage.page.title,
+    };
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Document conversion failed';
-    const failedJob = await prisma.asyncJobRun.update({
-      where: { id: data.jobRunId },
+    const failedCount = await prisma.asyncJobRun.updateMany({
+      where: { id: data.jobRunId, status: AsyncJobStatus.RUNNING },
       data: {
         status: AsyncJobStatus.FAILED,
         error: message,
         completedAt: new Date(),
       },
     });
-    notifyAsyncJob(failedJob);
+    if (failedCount.count)
+      notifyAsyncJob(await prisma.asyncJobRun.findUniqueOrThrow({ where: { id: data.jobRunId } }));
     throw error;
   }
 }

@@ -15,7 +15,15 @@ import {
 import {
   requireBoardAccess,
   requireBoardWriteAccess,
+  requireWorkspaceAccess,
 } from '../../../shared/authorization/access.service.js';
+import {
+  canReadWikiPage,
+  canWriteWikiPage,
+  loadUserWikiContext,
+} from '../../wiki/services/wiki-rbac.service.js';
+import { syncWikiLinksInTx } from '../../wiki/services/wiki.service.js';
+import { safeEnqueueWikiReindex } from '../../wiki/services/wiki-async.service.js';
 import { accessErrors } from '../../../shared/authorization/access.errors.js';
 import { AppError } from '../../../shared/errors/app.error.js';
 import { countTasks, MAX_TASKS_PER_CARD } from '../../cards/child-resources/repository.js';
@@ -159,6 +167,16 @@ const archiveCardPayloadSchema = z.object({
   expectedUpdatedAt: z.string().datetime({ offset: true }).optional(),
 });
 
+const updateWikiPagePayloadSchema = z.object({
+  pageId: uuid,
+  workspaceId: uuid,
+  baseVersion: z.number().int().positive(),
+  title: z.string().trim().min(1).max(200).optional(),
+  proposedContentMarkdown: z.string().max(250_000),
+  previousContentMarkdown: z.string().max(250_000).optional(),
+  diffSummary: z.string().max(10_000).optional(),
+});
+
 export const decideProposalSchema = z.object({
   decision: z.enum(['APPROVE', 'REJECT']),
   editedPayload: z.record(z.string(), z.unknown()).optional(),
@@ -180,6 +198,7 @@ function parseActionPayload(actionType: AiActionType, raw: unknown) {
     [AiActionType.ADD_CARD_COMMENT]: addCardCommentPayloadSchema,
     [AiActionType.CREATE_QUICK_NOTE]: createQuickNotePayloadSchema,
     [AiActionType.ARCHIVE_CARD]: archiveCardPayloadSchema,
+    [AiActionType.UPDATE_WIKI_PAGE]: updateWikiPagePayloadSchema,
   };
   const result = schemas[actionType].safeParse(raw);
   if (!result.success) {
@@ -477,16 +496,32 @@ export type ListBoardProposalsOptions = {
   cursor?: string;
 };
 
+function extractWikiPageIdFromProposal(proposal: {
+  actionType: AiActionType;
+  payloadJson: Prisma.JsonValue;
+}): string | null {
+  if (proposal.actionType !== AiActionType.UPDATE_WIKI_PAGE) return null;
+  if (
+    !proposal.payloadJson ||
+    typeof proposal.payloadJson !== 'object' ||
+    Array.isArray(proposal.payloadJson)
+  ) {
+    return null;
+  }
+  const rawPageId = (proposal.payloadJson as Record<string, unknown>).pageId;
+  return typeof rawPageId === 'string' && uuid.safeParse(rawPageId).success ? rawPageId : null;
+}
+
 export async function listBoardProposals(
   userId: string,
   boardId: string,
   statusOrOptions?: AiProposalStatus | ListBoardProposalsOptions,
 ) {
-  await requireBoardAccess(userId, boardId);
+  const boardAccess = await requireBoardAccess(userId, boardId);
   const options: ListBoardProposalsOptions =
     typeof statusOrOptions === 'string' ? { status: statusOrOptions } : (statusOrOptions ?? {});
   const take = Math.max(1, Math.min(options.limit ?? 50, 100));
-  return prisma.aiProposal.findMany({
+  const proposals = await prisma.aiProposal.findMany({
     where: {
       boardId,
       ...(options.status ? { status: options.status } : {}),
@@ -500,14 +535,68 @@ export async function listBoardProposals(
         ? { skip: Math.max(0, options.offset) }
         : {}),
   });
+
+  const wikiPageIds = Array.from(
+    new Set(
+      proposals
+        .map((p) => extractWikiPageIdFromProposal(p))
+        .filter((id): id is string => id !== null),
+    ),
+  );
+  if (wikiPageIds.length === 0) return proposals;
+
+  const wsAccess = await requireWorkspaceAccess(userId, boardAccess.workspaceId);
+  const wikiCtx = await loadUserWikiContext(userId, boardAccess.workspaceId, wsAccess.role);
+  const pages = await prisma.wikiPage.findMany({
+    where: { id: { in: wikiPageIds }, workspaceId: boardAccess.workspaceId },
+    select: {
+      id: true,
+      workspaceId: true,
+      boardId: true,
+      visibility: true,
+      allowedUserIds: true,
+      allowedFunctionalRoles: true,
+      createdBy: true,
+    },
+  });
+  const pageById = new Map(pages.map((p) => [p.id, p]));
+
+  return proposals.filter((proposal) => {
+    const pageId = extractWikiPageIdFromProposal(proposal);
+    if (!pageId) return true;
+    const page = pageById.get(pageId);
+    if (!page) return false;
+    return canReadWikiPage(page, wikiCtx);
+  });
 }
 
 export async function getBoardProposal(userId: string, boardId: string, proposalId: string) {
-  await requireBoardAccess(userId, boardId);
+  const boardAccess = await requireBoardAccess(userId, boardId);
   const proposal = await prisma.aiProposal.findFirst({
     where: { id: proposalId, boardId },
   });
   if (!proposal) throw accessErrors.notFound('AI Proposal');
+
+  const pageId = extractWikiPageIdFromProposal(proposal);
+  if (pageId) {
+    const wsAccess = await requireWorkspaceAccess(userId, boardAccess.workspaceId);
+    const wikiCtx = await loadUserWikiContext(userId, boardAccess.workspaceId, wsAccess.role);
+    const page = await prisma.wikiPage.findFirst({
+      where: { id: pageId, workspaceId: boardAccess.workspaceId },
+      select: {
+        id: true,
+        workspaceId: true,
+        boardId: true,
+        visibility: true,
+        allowedUserIds: true,
+        allowedFunctionalRoles: true,
+        createdBy: true,
+      },
+    });
+    if (!page || !canReadWikiPage(page, wikiCtx)) {
+      throw accessErrors.forbidden();
+    }
+  }
   return proposal;
 }
 
@@ -1194,6 +1283,78 @@ export async function decideProposal(
         executionResult = { card: archivedCard };
         break;
       }
+      case AiActionType.UPDATE_WIKI_PAGE: {
+        const p = validated as z.infer<typeof updateWikiPagePayloadSchema>;
+        const targetBoard = await tx.board.findUnique({
+          where: { id: boardId },
+          select: { workspaceId: true },
+        });
+        if (!targetBoard) throw accessErrors.notFound('Board');
+        if (
+          p.workspaceId !== targetBoard.workspaceId ||
+          (existing.workspaceId && existing.workspaceId !== targetBoard.workspaceId)
+        ) {
+          throw accessErrors.forbidden();
+        }
+        const wsAccess = await requireWorkspaceAccess(userId, targetBoard.workspaceId);
+        const wikiCtx = await loadUserWikiContext(userId, targetBoard.workspaceId, wsAccess.role);
+        const targetPage = await tx.wikiPage.findFirst({
+          where: { id: p.pageId, workspaceId: targetBoard.workspaceId, deletedAt: null },
+        });
+        if (!targetPage) throw accessErrors.notFound('Wiki page');
+        if (!canWriteWikiPage(targetPage, wikiCtx)) throw accessErrors.forbidden();
+
+        const nextVersion = p.baseVersion + 1;
+        const updateRes = await tx.wikiPage.updateMany({
+          where: {
+            id: p.pageId,
+            workspaceId: targetBoard.workspaceId,
+            deletedAt: null,
+            version: p.baseVersion,
+          },
+          data: {
+            title: p.title ?? targetPage.title,
+            contentMarkdown: p.proposedContentMarkdown,
+            version: nextVersion,
+            indexStatus: 'QUEUED',
+            indexError: null,
+            isPotentiallyStale: false,
+            staleReason: null,
+            updatedBy: userId,
+          },
+        });
+        if (updateRes.count === 0) {
+          throw new AppError(
+            409,
+            'CONFLICT',
+            'Wiki page was updated by another session. Please refresh and try again.',
+          );
+        }
+        const updatedPage = await tx.wikiPage.findUniqueOrThrow({ where: { id: p.pageId } });
+        await tx.wikiPageVersion.create({
+          data: {
+            pageId: updatedPage.id,
+            version: nextVersion,
+            title: updatedPage.title,
+            contentMarkdown: updatedPage.contentMarkdown,
+            editedBy: userId,
+          },
+        });
+        await syncWikiLinksInTx(tx, {
+          sourcePageId: updatedPage.id,
+          workspaceId: targetBoard.workspaceId,
+          boardId: updatedPage.boardId,
+          contentMarkdown: updatedPage.contentMarkdown,
+        });
+        executionResult = {
+          pageId: updatedPage.id,
+          workspaceId: updatedPage.workspaceId,
+          boardId: updatedPage.boardId,
+          version: updatedPage.version,
+          title: updatedPage.title,
+        };
+        break;
+      }
     }
 
     const savedProposal = await tx.aiProposal.update({
@@ -1226,6 +1387,27 @@ export async function decideProposal(
   });
 
   if (!txOut.idempotentReplay) {
+    if (
+      existing.actionType === AiActionType.UPDATE_WIKI_PAGE &&
+      txOut.result &&
+      typeof txOut.result === 'object' &&
+      'pageId' in txOut.result &&
+      'workspaceId' in txOut.result &&
+      'version' in txOut.result
+    ) {
+      const r = txOut.result as {
+        pageId: string;
+        workspaceId: string;
+        boardId?: string | null;
+        version: number;
+      };
+      safeEnqueueWikiReindex({
+        pageId: r.pageId,
+        workspaceId: r.workspaceId,
+        boardId: r.boardId ?? null,
+        version: r.version,
+      });
+    }
     await broadcastAiProposalUpdated(boardId, existing.requestedBy, {
       proposalId: existing.id,
       status: AiProposalStatus.APPROVED,
