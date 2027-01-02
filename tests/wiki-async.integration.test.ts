@@ -17,10 +17,7 @@ import {
   enqueueWikiReindex,
   getWikiReindexQueue,
 } from '../src/infrastructure/queue/queue.client.js';
-import {
-  emitAiJobUpdated,
-  emitWikiIndexUpdated,
-} from '../src/infrastructure/realtime/events.js';
+import { emitAiJobUpdated, emitWikiIndexUpdated } from '../src/infrastructure/realtime/events.js';
 import {
   dismissWikiPageStale,
   getAsyncJobRunById,
@@ -204,13 +201,15 @@ describe('wiki-async integration (real PostgreSQL + Redis)', () => {
       pageId: page.id,
       workspaceId,
       boardId,
+      version: page.version,
     });
     const job2 = await enqueueWikiReindex({
       pageId: page.id,
       workspaceId,
       boardId,
+      version: page.version,
     });
-    assert.equal(job1.id, `wiki-reindex-${page.id}`);
+    assert.equal(job1.id, `wiki-reindex-${page.id}-${page.version}`);
     assert.equal(job2.id, job1.id);
 
     const state = await job1.getState();
@@ -224,25 +223,46 @@ describe('wiki-async integration (real PostgreSQL + Redis)', () => {
 
     const manual = await requestManualWikiReindex(ownerId, workspaceId, page.id);
     assert.equal(manual.indexStatus, WikiIndexStatus.QUEUED);
-    assert.equal(manual.jobId, `wiki-reindex-${page.id}`);
+    assert.equal(manual.jobId, `wiki-reindex-${page.id}-${page.version}`);
 
     // Clean up test job from Redis
     const queued = await queue.getJob(manual.jobId);
     await queued?.remove().catch(() => undefined);
 
-    // Run processor directly (AI_SERVICE_URL unset -> graceful READY with estimated chunks)
+    // Run processor directly (AI_SERVICE_URL unset -> fails closed; configured -> READY with reported chunk_count)
     const prevUrl = process.env.AI_SERVICE_URL;
+    const origFetch = globalThis.fetch;
     delete process.env.AI_SERVICE_URL;
     try {
+      await assert.rejects(
+        () =>
+          processWikiReindexJob({
+            pageId: page.id,
+            workspaceId,
+            boardId,
+            version: page.version,
+          }),
+        /AI_SERVICE_URL is not configured/,
+      );
+
+      process.env.AI_SERVICE_URL = 'http://ai-mock.local';
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify({ chunk_count: 3 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })) as typeof fetch;
       const result = await processWikiReindexJob({
         pageId: page.id,
         workspaceId,
         boardId,
+        version: page.version,
       });
       assert.equal(result.indexStatus, WikiIndexStatus.READY);
-      assert.ok((result.chunkCount ?? 0) >= 1);
+      assert.equal(result.chunkCount, 3);
     } finally {
+      globalThis.fetch = origFetch;
       if (prevUrl !== undefined) process.env.AI_SERVICE_URL = prevUrl;
+      else delete process.env.AI_SERVICE_URL;
     }
   });
 

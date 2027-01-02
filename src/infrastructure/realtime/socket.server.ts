@@ -7,7 +7,10 @@ import { redis } from '../redis/client.js';
 import { prisma } from '../database/prisma.js';
 import { requireBoardAccess } from '../../shared/authorization/access.service.js';
 import { requireWorkspaceAccess } from '../../shared/authorization/access.service.js';
-import { loadUserWikiContext, canReadWikiPage } from '../../modules/wiki/services/wiki-rbac.service.js';
+import {
+  loadUserWikiContext,
+  canReadWikiPage,
+} from '../../modules/wiki/services/wiki-rbac.service.js';
 import { authenticate } from '../../modules/auth/services/token.service.js';
 import { parseCardId, moveCardSchema } from '../../modules/cards/dto/card.schema.js';
 import { moveCard } from '../../modules/cards/services/card.service.js';
@@ -157,7 +160,9 @@ async function authorizedWikiPageRoomSocketIds(
   workspaceId: string,
   pageId: string,
 ) {
-  const page = await prisma.wikiPage.findFirst({ where: { id: pageId, workspaceId, deletedAt: null } });
+  const page = await prisma.wikiPage.findFirst({
+    where: { id: pageId, workspaceId, deletedAt: null },
+  });
   if (!page) return [];
   return authorizedRoomSocketIds(io, room, async (userId) => {
     const access = await requireWorkspaceAccess(userId, workspaceId);
@@ -393,22 +398,32 @@ export async function attachSocketServer(httpServer: HttpServer) {
       io.to(USER_ROOM(userId)).emit('ai:proposal:updated', data),
     emitWikiIndexUpdated: (data) => {
       const room = data.boardId ? BOARD_ROOM(data.boardId) : WORKSPACE_ROOM(data.workspaceId);
-      void authorizedWikiPageRoomSocketIds(io, room, data.workspaceId, data.pageId).then((recipients) => {
-        if (recipients.length > 0) io.to(recipients).emit('wiki:index:updated', data);
-      });
+      void authorizedWikiPageRoomSocketIds(io, room, data.workspaceId, data.pageId).then(
+        (recipients) => {
+          if (recipients.length > 0) io.to(recipients).emit('wiki:index:updated', data);
+        },
+      );
     },
     emitAiJobUpdated: (data) => {
       const room = data.boardId ? BOARD_ROOM(data.boardId) : WORKSPACE_ROOM(data.workspaceId);
-      if (data.targetId) {
-        void authorizedWikiPageRoomSocketIds(io, room, data.workspaceId, data.targetId).then((recipients) => {
-          if (recipients.length > 0) io.to(recipients).emit('ai:job:updated', data);
-        });
+      const isWikiPageTarget = Boolean(data.targetId) && data.type !== 'WIKI_CONVERT';
+      if (isWikiPageTarget && data.targetId) {
+        void authorizedWikiPageRoomSocketIds(io, room, data.workspaceId, data.targetId).then(
+          (recipients) => {
+            const targets = data.createdBy
+              ? [USER_ROOM(data.createdBy), ...recipients]
+              : recipients;
+            if (targets.length > 0) io.to(targets).emit('ai:job:updated', data);
+          },
+        );
       } else {
         void authorizedRoomSocketIds(io, room, async (userId) => {
+          if (data.createdBy && userId === data.createdBy) return;
           const access = await requireWorkspaceAccess(userId, data.workspaceId);
           if (access.role !== 'OWNER') throw socketError('JOB_FORBIDDEN');
         }).then((recipients) => {
-          if (recipients.length > 0) io.to(recipients).emit('ai:job:updated', data);
+          const targets = data.createdBy ? [USER_ROOM(data.createdBy), ...recipients] : recipients;
+          if (targets.length > 0) io.to(targets).emit('ai:job:updated', data);
         });
       }
     },

@@ -35,6 +35,7 @@ export type AiJobUpdatedPayload = {
   status: 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
   progress: number;
   targetId: string | null;
+  createdBy?: string;
   resultJson: unknown;
   error: string | null;
 };
